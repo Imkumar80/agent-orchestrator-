@@ -84,6 +84,14 @@ type StartRequest struct {
 	SessionID     domain.SessionID `json:"session_id"`
 	Task          domain.Task      `json:"task"`
 	MemoryContext string           `json:"memory_context,omitempty"`
+	Continue      *Continuation    `json:"continue,omitempty"`
+}
+
+// Continuation identifies the native conversation to continue. PriorUsage is
+// what its earlier sessions used, for providers that report running totals.
+type Continuation struct {
+	NativeProviderSessionID string            `json:"native_provider_session_id"`
+	PriorUsage              domain.TokenUsage `json:"prior_usage"`
 }
 
 // SessionRef maps the canonical orchestrator session to the provider-native

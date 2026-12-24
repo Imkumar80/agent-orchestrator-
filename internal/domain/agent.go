@@ -42,4 +42,6 @@ type AgentCapabilities struct {
 	ToolEvents           bool `json:"tool_events"`
 	Interruption         bool `json:"interruption"`
 	MemoryContext        bool `json:"memory_context"`
+	// Continuation means a new session can continue an ended conversation.
+	Continuation bool `json:"continuation"`
 }

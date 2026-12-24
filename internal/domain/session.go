@@ -72,6 +72,31 @@ type TokenUsage struct {
 // Total returns all tokens processed, counting cached input at full size.
 func (u TokenUsage) Total() int64 { return u.InputTokens + u.OutputTokens }
 
+func (u TokenUsage) Add(v TokenUsage) TokenUsage {
+	return TokenUsage{
+		InputTokens:           u.InputTokens + v.InputTokens,
+		CachedInputTokens:     u.CachedInputTokens + v.CachedInputTokens,
+		CacheWriteInputTokens: u.CacheWriteInputTokens + v.CacheWriteInputTokens,
+		OutputTokens:          u.OutputTokens + v.OutputTokens,
+		ReasoningOutputTokens: u.ReasoningOutputTokens + v.ReasoningOutputTokens,
+	}
+}
+
+// Sub removes earlier usage from a running total. A value below the earlier
+// usage is not a running total, so it is returned unchanged.
+func (u TokenUsage) Sub(prior TokenUsage) TokenUsage {
+	if u.InputTokens < prior.InputTokens || u.OutputTokens < prior.OutputTokens {
+		return u
+	}
+	return TokenUsage{
+		InputTokens:           u.InputTokens - prior.InputTokens,
+		CachedInputTokens:     max(0, u.CachedInputTokens-prior.CachedInputTokens),
+		CacheWriteInputTokens: max(0, u.CacheWriteInputTokens-prior.CacheWriteInputTokens),
+		OutputTokens:          u.OutputTokens - prior.OutputTokens,
+		ReasoningOutputTokens: max(0, u.ReasoningOutputTokens-prior.ReasoningOutputTokens),
+	}
+}
+
 // SessionMemoryTrace is an immutable record of context selected for one run.
 // SuppliedToAdapter means included in the provider execution request, not read by the agent.
 type SessionMemoryTrace struct {

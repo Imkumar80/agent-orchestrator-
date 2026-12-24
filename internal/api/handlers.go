@@ -94,6 +94,8 @@ type taskInput struct {
 	Description      string               `json:"description"`
 	Provider         domain.AgentProvider `json:"provider"`
 	WorkingDirectory string               `json:"working_directory"`
+	Model            string               `json:"model"`
+	ContinueSession  domain.SessionID     `json:"continue_session_id"`
 }
 
 type taskResponse struct {
@@ -117,7 +119,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 	task := domain.Task{
 		ID: request.Task.ID, Description: request.Task.Description,
 		Provider: request.Task.Provider, WorkingDirectory: request.Task.WorkingDirectory,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: time.Now().UTC(), Model: request.Task.Model, ContinueSessionID: request.Task.ContinueSession,
 	}
 	// Provider processes outlive the HTTP request. The application execution
 	// context owns accepted work; request cancellation is checked before dispatch.

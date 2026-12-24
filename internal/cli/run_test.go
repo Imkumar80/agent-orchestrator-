@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
@@ -27,6 +28,7 @@ func TestRunGateHelper(t *testing.T) {
 	_ = os.WriteFile("artifact.txt", []byte("from tests"), 0o600)
 	data, _ := os.ReadFile("code.txt")
 	if string(data) != "fixed" {
+		fmt.Println("helper says broken")
 		os.Exit(1)
 	}
 	os.Exit(0)
@@ -50,6 +52,10 @@ func TestRunTestsAgentChangesInSeparateWorktree(t *testing.T) {
 			repo := runTestRepository(t)
 			var worktree string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/providers" {
+					fmt.Fprint(w, `{"providers":[]}`)
+					return
+				}
 				status := domain.SessionRunning
 				if r.Method == http.MethodPost {
 					var body struct{ Task domain.Task }
@@ -70,7 +76,7 @@ func TestRunTestsAgentChangesInSeparateWorktree(t *testing.T) {
 			}))
 			defer server.Close()
 			var out strings.Builder
-			err := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), []string{"--server", server.URL, "run", "--description", "fix it", "--repo", repo, "--", os.Args[0], "-test.run=^TestRunGateHelper$"})
+			err := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), []string{"--server", server.URL, "run", "--description", "fix it", "--repo", repo, "--attempts", "1", "--", os.Args[0], "-test.run=^TestRunGateHelper$"})
 			if test.wantErr == "" && err != nil || test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
 				t.Fatalf("run error = %v, want %q\n%s", err, test.wantErr, out.String())
 			}
@@ -102,6 +108,10 @@ func TestRunCancellationCancelsSession(t *testing.T) {
 	defer cancel()
 	cancelled := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/providers" {
+			fmt.Fprint(w, `{"providers":[]}`)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/cancel") {
 			cancelled = true
 			fmt.Fprint(w, `{"accepted":true}`)
@@ -118,6 +128,105 @@ func TestRunCancellationCancelsSession(t *testing.T) {
 	err := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}.Run(ctx, []string{"--server", server.URL, "run", "--description", "x", "--repo", repo, "--", os.Args[0]})
 	if !errors.Is(err, context.Canceled) || !cancelled {
 		t.Fatalf("error = %v, session cancelled = %v", err, cancelled)
+	}
+}
+
+func TestRunRetries(t *testing.T) {
+	previous := runPollInterval
+	runPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { runPollInterval = previous })
+	for _, test := range []struct {
+		name         string
+		continuation bool
+		writes       []string // code.txt content written by each attempt
+		flags        []string
+		wantModels   []string
+		wantErr      string
+		wantTokens   string
+	}{
+		{"continues the session", true, []string{"bad", "fixed"}, nil, []string{"", ""}, "", "Tokens    240 "},
+		{"starts again without continuation", false, []string{"bad", "fixed"}, nil, []string{"", ""}, "", "Tokens    240 "},
+		{"last attempt uses the strong model", true, []string{"bad", "bad", "fixed"}, []string{"--model", "cheap", "--strong-model", "strong"}, []string{"cheap", "cheap", "strong"}, "", "Tokens    360 "},
+		{"stops after the last attempt", true, []string{"bad", "bad"}, []string{"--attempts", "2"}, []string{"", ""}, "tests failed", "Tokens    240 "},
+		{"stops at the budget", true, []string{"bad", "bad"}, []string{"--budget", "240"}, []string{"", ""}, "token budget (240 of 240 used)", "Tokens    240 "},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := runTestRepository(t)
+			var tasks []map[string]string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/providers" {
+					fmt.Fprintf(w, `{"providers":[{"name":"codex","available":true,"capabilities":{"continuation":%t}}]}`, test.continuation)
+					return
+				}
+				if r.Method != http.MethodPost {
+					writeRunSession(w, domain.SessionCompleted)
+					return
+				}
+				var body struct{ Task map[string]string }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				tasks = append(tasks, body.Task)
+				if len(tasks) > len(test.writes) {
+					t.Error("too many attempts")
+					http.Error(w, "{}", http.StatusBadRequest)
+					return
+				}
+				if _, err := os.Stat(filepath.Join(body.Task["working_directory"], "artifact.txt")); err == nil {
+					t.Error("a file created by the previous tests was left for the agent")
+				}
+				if err := os.WriteFile(filepath.Join(body.Task["working_directory"], "code.txt"), []byte(test.writes[len(tasks)-1]), 0o600); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusAccepted)
+				writeRunSession(w, domain.SessionRunning)
+			}))
+			defer server.Close()
+			var out strings.Builder
+			args := append([]string{"--server", server.URL, "run", "--description", "fix it", "--repo", repo}, test.flags...)
+			err := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), append(args, "--", os.Args[0], "-test.run=^TestRunGateHelper$"))
+			if test.wantErr == "" && err != nil || test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
+				t.Fatalf("run error = %v, want %q\n%s", err, test.wantErr, out.String())
+			}
+			if len(tasks) != len(test.wantModels) || !strings.Contains(out.String(), test.wantTokens) {
+				t.Fatalf("attempts = %d, want %d\n%s", len(tasks), len(test.wantModels), out.String())
+			}
+			for i, task := range tasks {
+				if task["model"] != test.wantModels[i] {
+					t.Errorf("attempt %d model = %q, want %q", i+1, task["model"], test.wantModels[i])
+				}
+				if i == 0 {
+					continue
+				}
+				if !strings.Contains(task["description"], "helper says broken") {
+					t.Errorf("retry did not include the test output: %q", task["description"])
+				}
+				if (task["continue_session_id"] == "s1") != test.continuation || strings.Contains(task["description"], "Task: fix it") == test.continuation {
+					t.Errorf("retry task = %v", task)
+				}
+			}
+		})
+	}
+}
+
+func TestClipKeepsStartAndEnd(t *testing.T) {
+	got := clip("START"+strings.Repeat("é", 5000)+"END", 300)
+	if !strings.HasPrefix(got, "START") || !strings.HasSuffix(got, "END") || len(got) > 350 || !utf8.ValidString(got) {
+		t.Fatalf("clip = %q", got)
+	}
+	if clip("short", 300) != "short" {
+		t.Fatal("short output changed")
+	}
+}
+
+func TestTestPathDetection(t *testing.T) {
+	for path, want := range map[string]bool{
+		"sum_test.go": true, "tests/api.py": true, "test_api.py": true, "src/app.spec.ts": true, "src/FooTest.java": true, "pkg/testdata/a.json": true,
+		"latest.go": false, "internal/workspace/inspect.go": false, "contest.py": false, "src/spectrum.ts": false,
+	} {
+		if testPath.MatchString(path) != want {
+			t.Errorf("testPath(%q) = %v, want %v", path, !want, want)
+		}
 	}
 }
 

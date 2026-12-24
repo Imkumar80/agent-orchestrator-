@@ -16,6 +16,10 @@ type Task struct {
 	Provider         AgentProvider `json:"provider"`
 	WorkingDirectory string        `json:"working_directory"`
 	CreatedAt        time.Time     `json:"created_at"`
+	// Model overrides the provider's configured model for this task.
+	Model string `json:"model,omitempty"`
+	// ContinueSessionID continues the conversation of an ended session.
+	ContinueSessionID SessionID `json:"continue_session_id,omitempty"`
 }
 
 // Validate checks the task's provider-neutral invariants. It does not access
@@ -32,6 +36,9 @@ func (t Task) Validate() error {
 	}
 	if strings.TrimSpace(t.WorkingDirectory) == "" || !filepath.IsAbs(t.WorkingDirectory) {
 		return fmt.Errorf("%w: working directory must be an absolute path", ErrInvalidTask)
+	}
+	if strings.TrimSpace(t.Model) != t.Model || strings.HasPrefix(t.Model, "-") {
+		return fmt.Errorf("%w: model must not start with a dash or contain surrounding whitespace", ErrInvalidTask)
 	}
 	if t.CreatedAt.IsZero() {
 		return fmt.Errorf("%w: creation timestamp is required", ErrInvalidTask)

@@ -99,6 +99,9 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 	if err := task.Validate(); err != nil {
 		return domain.Session{}, err
 	}
+	if _, err := m.continuation(ctx, task); err != nil {
+		return domain.Session{}, err
+	}
 	id, err := m.newID()
 	if err != nil {
 		return domain.Session{}, err
@@ -119,6 +122,48 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 		return domain.Session{}, fmt.Errorf("create session for task %q: %w", task.ID, err)
 	}
 	return session, nil
+}
+
+// continuation resolves the ended session a task continues, or returns nil when
+// the task starts a new conversation.
+func (m *Manager) continuation(ctx context.Context, task domain.Task) (*ports.Continuation, error) {
+	if task.ContinueSessionID == "" {
+		return nil, nil
+	}
+	if m.registry == nil {
+		return nil, ErrInvalidDependency
+	}
+	provider, err := m.registry.Get(task.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if !provider.Capabilities().Continuation {
+		return nil, fmt.Errorf("%w: provider %q cannot continue a session", ErrUnsupportedCapability, task.Provider)
+	}
+	previous, err := m.get(ctx, task.ContinueSessionID)
+	if err != nil {
+		return nil, err
+	}
+	if previous.Provider != task.Provider || previous.NativeProviderSessionID == "" {
+		return nil, fmt.Errorf("%w: session %q cannot be continued by provider %q", domain.ErrInvalidTask, previous.ID, task.Provider)
+	}
+	sessions, err := m.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions to continue %q: %w", previous.ID, err)
+	}
+	result := &ports.Continuation{NativeProviderSessionID: previous.NativeProviderSessionID}
+	for _, item := range sessions {
+		if item.Provider != previous.Provider || item.NativeProviderSessionID != previous.NativeProviderSessionID {
+			continue
+		}
+		if !item.Status.Terminal() {
+			return nil, fmt.Errorf("%w: session %q is still active", domain.ErrInvalidTransition, item.ID)
+		}
+		if item.Usage != nil {
+			result.PriorUsage = result.PriorUsage.Add(*item.Usage)
+		}
+	}
+	return result, nil
 }
 
 // CreateAndStart creates a durable session before starting its provider.
@@ -187,6 +232,10 @@ func (m *Manager) start(ctx context.Context, id domain.SessionID, task domain.Ta
 	if err := task.Validate(); err != nil {
 		return domain.Session{}, err
 	}
+	continuation, err := m.continuation(ctx, task)
+	if err != nil {
+		return domain.Session{}, err
+	}
 	unlock, err := m.locks.acquire(ctx, id)
 	if err != nil {
 		return domain.Session{}, fmt.Errorf("lock session %q for start: %w", id, err)
@@ -234,7 +283,7 @@ func (m *Manager) start(ctx context.Context, id domain.SessionID, task domain.Ta
 			m.logger.Warn("could not save session memory trace", "session_id", starting.ID, "error", err)
 		}
 	}
-	ref, startErr := provider.Start(ctx, ports.StartRequest{SessionID: starting.ID, Task: task, MemoryContext: memoryContext})
+	ref, startErr := provider.Start(ctx, ports.StartRequest{SessionID: starting.ID, Task: task, MemoryContext: memoryContext, Continue: continuation})
 	if startErr != nil {
 		cleanupRef := ports.SessionRef{
 			SessionID:               starting.ID,

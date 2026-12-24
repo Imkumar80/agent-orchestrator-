@@ -6,9 +6,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,12 +18,19 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
-const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] -- TEST_COMMAND [ARGS...]"
+const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] -- TEST_COMMAND [ARGS...]"
+
+// maxFailureBytes limits how much test output is sent back to the agent.
+const maxFailureBytes = 4000
 
 var runPollInterval = 500 * time.Millisecond
 
+// testPath matches common names of test files and directories.
+var testPath = regexp.MustCompile(`(^|[/._-])([Tt]ests?|[Ss]pecs?|testdata|__tests__|conftest)([/._-]|$)|[a-z0-9](Tests?|Spec)\.`)
+
 // run executes one task in a new git worktree and then runs the caller's test
-// command there. It never commits, merges or changes the caller's checkout.
+// command there, sending failures back to the agent until the tests pass or the
+// attempts or token budget run out. It never commits, merges or changes the caller's checkout.
 func (r Runner) run(ctx context.Context, c *client.Client, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(r.Err)
@@ -32,6 +41,10 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	description := fs.String("description", "", "task description")
 	provider := fs.String("provider", "codex", "agent provider")
 	repo := fs.String("repo", ".", "git repository")
+	model := fs.String("model", "", "model for the task (default: the provider's setting)")
+	strongModel := fs.String("strong-model", "", "model for the last attempt")
+	attempts := fs.Int("attempts", 3, "maximum attempts")
+	budget := fs.Int64("budget", 0, "start no new attempt once this many tokens are used (0: no limit)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -41,6 +54,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	test := fs.Args()
 	if strings.TrimSpace(*description) == "" || len(test) == 0 {
 		return errors.New(runUsage)
+	}
+	if *attempts < 1 || *budget < 0 {
+		return errors.New("--attempts must be at least 1 and --budget must not be negative")
 	}
 	name := domain.AgentProvider(*provider)
 	if err := name.Validate(); err != nil {
@@ -77,57 +93,156 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if _, err := git(ctx, root, "worktree", "add", "-b", branch, worktree, base); err != nil {
 		return err
 	}
-	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: worktree, CreatedAt: time.Now().UTC()}
-	response, err := c.CreateTask(ctx, task)
-	if err != nil {
-		// The request may have started an agent before failing, so keep the worktree.
-		return fmt.Errorf("start task (worktree kept at %s): %w", worktree, err)
-	}
-	fmt.Fprintf(r.Out, "Session   %s\nWorktree  %s\nBranch    %s\nWaiting for %s...\n", response.Session.ID, worktree, branch, name)
-	session, err := waitForSession(ctx, c, response.Session.ID)
-	if err != nil {
-		return fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
+	fmt.Fprintf(r.Out, "Worktree  %s\nBranch    %s\n", worktree, branch)
+	canContinue := continues(ctx, c, name)
+
+	var failure error
+	var used domain.TokenUsage
+	usageKnown := true
+	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: worktree, Model: *model}
+	for attempt := 1; ; attempt++ {
+		if attempt > 1 {
+			if task.ID, err = client.NewTaskID(); err != nil {
+				return err
+			}
+		}
+		if attempt == *attempts && attempt > 1 && *strongModel != "" {
+			task.Model = *strongModel
+		}
+		task.CreatedAt = time.Now().UTC()
+		response, err := c.CreateTask(ctx, task)
+		if err != nil {
+			// The request may have started an agent before failing, so keep the worktree.
+			return fmt.Errorf("start attempt %d (worktree kept at %s): %w", attempt, worktree, err)
+		}
+		label := string(name)
+		if task.Model != "" {
+			label += " (" + task.Model + ")"
+		}
+		fmt.Fprintf(r.Out, "\nAttempt %d of %d: %s, session %s\n", attempt, *attempts, label, response.Session.ID)
+		session, err := waitForSession(ctx, c, response.Session.ID)
+		if err != nil {
+			return fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
+		}
+		if session.Usage != nil {
+			used = used.Add(*session.Usage)
+			fmt.Fprintf(r.Out, "Tokens: %s\n", usageText(*session.Usage))
+		} else {
+			usageKnown = false
+		}
+
+		// Stage the change before testing, so files the tests create are not in it.
+		if _, err := git(ctx, worktree, "add", "-A"); err != nil {
+			return err
+		}
+		changed, err := git(ctx, worktree, "diff", "--cached", "--name-only", base)
+		if err != nil {
+			return err
+		}
+		if session.Status != domain.SessionCompleted {
+			failure = fmt.Errorf("agent session ended as %s; tests were not run", session.Status)
+			if session.Error != nil {
+				failure = fmt.Errorf("%w: %s", failure, session.Error.Message)
+			}
+			break
+		}
+		if changed == "" {
+			failure = errors.New("the agent changed nothing; tests were not run")
+			break
+		}
+		fmt.Fprintf(r.Out, "Testing: %s\n", strings.Join(test, " "))
+		var output bytes.Buffer
+		command := exec.CommandContext(ctx, test[0], test[1:]...)
+		command.Dir = worktree
+		// One writer for both streams: os/exec then never writes concurrently.
+		both := io.MultiWriter(r.Out, &output)
+		command.Stdout, command.Stderr = both, both
+		testErr := command.Run()
+		if testErr == nil {
+			failure = nil
+			break
+		}
+		failure = fmt.Errorf("tests failed: %w", testErr)
+		var exit *exec.ExitError
+		if ctx.Err() != nil || !errors.As(testErr, &exit) || attempt == *attempts {
+			break // Another attempt cannot fix a command that did not run.
+		}
+		if *budget > 0 && !usageKnown {
+			failure = fmt.Errorf("%w; stopped because %s did not report tokens for the budget", failure, name)
+			break
+		}
+		if *budget > 0 && used.Total() >= *budget {
+			failure = fmt.Errorf("%w; stopped at the token budget (%d of %d used)", failure, used.Total(), *budget)
+			break
+		}
+		// Drop what the tests changed, returning to the staged agent work.
+		if _, err := git(ctx, worktree, "checkout", "--", "."); err != nil {
+			return err
+		}
+		if _, err := git(ctx, worktree, "clean", "-fdq"); err != nil {
+			return err
+		}
+		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(output.String(), maxFailureBytes)
+		if canContinue {
+			task.ContinueSessionID = session.ID
+		} else {
+			task.Description = "Task: " + *description + "\n\nA previous attempt is already in the working directory. " + task.Description
+		}
 	}
 
-	// Record the change before testing, so files the tests create are not in it.
-	if _, err := git(ctx, worktree, "add", "-A"); err != nil {
-		return err
-	}
 	diff, err := git(ctx, worktree, "diff", "--cached", base)
 	if err != nil {
-		return err
+		return errors.Join(failure, err)
 	}
 	if diff != "" {
 		fmt.Fprintf(r.Out, "\n%s\n", diff)
 	}
-	var failure error
-	switch {
-	case session.Status != domain.SessionCompleted:
-		failure = fmt.Errorf("agent session ended as %s; tests were not run", session.Status)
-		if session.Error != nil {
-			failure = fmt.Errorf("%w: %s", failure, session.Error.Message)
-		}
-	case diff == "":
-		failure = errors.New("the agent changed nothing; tests were not run")
-	default:
-		fmt.Fprintf(r.Out, "\nTesting: %s\n", strings.Join(test, " "))
-		command := exec.CommandContext(ctx, test[0], test[1:]...)
-		command.Dir = worktree
-		command.Stdout, command.Stderr = r.Out, r.Err
-		if err := command.Run(); err != nil {
-			failure = fmt.Errorf("tests failed: %w", err)
+	names, err := git(ctx, worktree, "diff", "--cached", "--name-only", base)
+	if err != nil {
+		return errors.Join(failure, err)
+	}
+	for _, path := range strings.Split(names, "\n") {
+		if testPath.MatchString(path) {
+			fmt.Fprintf(r.Out, "\nWARNING: the agent changed a test file: %s", path)
 		}
 	}
 	result := "PASSED"
 	if failure != nil {
 		result = "NOT PASSED"
 	}
-	tokens := "not reported"
-	if session.Usage != nil {
-		tokens = usageText(*session.Usage)
+	tokens := usageText(used)
+	if used.Total() == 0 && !usageKnown {
+		tokens = "not reported"
+	} else if !usageKnown {
+		tokens += ", some attempts not reported"
 	}
 	fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nWorktree  %s\nBranch    %s (changes staged, not committed or merged)\nTo discard: git worktree remove --force \"%s\", then git branch -D %s\n", result, tokens, worktree, branch, worktree, branch)
 	return failure
+}
+
+// continues reports whether the provider can continue an ended conversation.
+// If that is unknown, retries start a new one, which every provider supports.
+func continues(ctx context.Context, c *client.Client, name domain.AgentProvider) bool {
+	providers, err := c.ListProviders(ctx)
+	if err != nil {
+		return false
+	}
+	for _, p := range providers {
+		if p.Name == name && p.Capabilities != nil {
+			return p.Capabilities.Continuation
+		}
+	}
+	return false
+}
+
+// clip keeps the start and the end of long output, where failures usually are.
+func clip(text string, limit int) string {
+	if len(text) <= limit {
+		return strings.ToValidUTF8(text, "")
+	}
+	head := limit / 3
+	tail := limit - head
+	return strings.ToValidUTF8(text[:head], "") + fmt.Sprintf("\n[... %d bytes left out ...]\n", len(text)-limit) + strings.ToValidUTF8(text[len(text)-tail:], "")
 }
 
 func usageText(u domain.TokenUsage) string {

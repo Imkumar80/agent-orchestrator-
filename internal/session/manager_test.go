@@ -64,6 +64,16 @@ func (r *memorySessionRepository) GetMemoryTrace(_ context.Context, id domain.Se
 	return trace, nil
 }
 
+func (r *memorySessionRepository) List(context.Context) ([]domain.Session, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	items := make([]domain.Session, 0, len(r.sessions))
+	for _, item := range r.sessions {
+		items = append(items, item)
+	}
+	return items, nil
+}
+
 func waitForStatusUpdate(t *testing.T, updates <-chan domain.Session, want domain.SessionStatus) domain.Session {
 	t.Helper()
 	timer := time.NewTimer(2 * time.Second)
@@ -1289,5 +1299,40 @@ func TestStartWithMemoryRecordsSuppliedRecords(t *testing.T) {
 				t.Fatalf("trace = %+v", trace)
 			}
 		})
+	}
+}
+
+func TestContinuationResolvesEndedConversation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	add := func(r *memorySessionRepository, id, native string, status domain.SessionStatus, input int64) {
+		t.Helper()
+		if err := r.Create(ctx, domain.Session{ID: domain.SessionID(id), TaskID: "old", Provider: domain.ProviderCodex, NativeProviderSessionID: native, Status: status, CreatedAt: now, UpdatedAt: now, Usage: &domain.TokenUsage{InputTokens: input}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repository := newMemorySessionRepository()
+	add(repository, "first", "thread", domain.SessionCompleted, 100)
+	add(repository, "second", "thread", domain.SessionCompleted, 40)
+	add(repository, "unrelated", "other", domain.SessionCompleted, 7)
+	add(repository, "active", "busy", domain.SessionRunning, 0)
+	add(repository, "never-started", "", domain.SessionFailed, 0)
+	manager, _ := newTestManager(t, repository, domain.AgentCapabilities{Continuation: true})
+	task := testTask(t)
+	task.ContinueSessionID = "second"
+	got, err := manager.continuation(ctx, task)
+	if err != nil || got.NativeProviderSessionID != "thread" || got.PriorUsage.InputTokens != 140 {
+		t.Fatalf("continuation = %+v, %v", got, err)
+	}
+	for id, want := range map[domain.SessionID]error{"active": domain.ErrInvalidTransition, "never-started": domain.ErrInvalidTask, "missing": domain.ErrSessionNotFound} {
+		task.ContinueSessionID = id
+		if _, err := manager.Create(ctx, task); !errors.Is(err, want) {
+			t.Errorf("Create(continue %s) error = %v, want %v", id, err, want)
+		}
+	}
+	unsupported, _ := newTestManager(t, repository, domain.AgentCapabilities{})
+	task.ContinueSessionID = "second"
+	if _, err := unsupported.Create(ctx, task); !errors.Is(err, ErrUnsupportedCapability) {
+		t.Errorf("unsupported provider error = %v", err)
 	}
 }

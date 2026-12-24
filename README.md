@@ -298,10 +298,21 @@ then runs your test command there:
 go run ./cmd/orchestrator run --description "Fix the login bug" -- go test ./...
 ```
 
+If the tests fail, the agent gets the shortened test output and tries again, up to
+three attempts. Optional flags, placed before `--`:
+
+| Flag | Meaning |
+| --- | --- |
+| `--attempts N` | Maximum attempts (default 3; 1 turns retries off). |
+| `--model NAME` | Model for the task. |
+| `--strong-model NAME` | Model for the last attempt. |
+| `--budget TOKENS` | Start no new attempt once this many tokens are used. An attempt already running is not stopped, so the total can go over. |
+
 It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
 error unless the tests pass. Your checkout is not changed and nothing is committed
-or merged. The agent starts from the last commit, so commit your work first. Check
-the diff for edits to the tests themselves; a pass only means the command succeeded.
+or merged. The agent starts from the last commit, so commit your work first. A
+warning lists changed files that look like tests, but check the diff yourself; a pass
+only means the command succeeded.
 
 ### Optional: open the interactive dashboard
 

@@ -103,7 +103,8 @@ func (c *Coordinator) Execute(ctx context.Context, task domain.Task) (domain.Ses
 
 	var created domain.Session
 	var err error
-	if c.memory != nil {
+	// A continued conversation already received its memories.
+	if c.memory != nil && task.ContinueSessionID == "" {
 		if structured, ok := c.memory.(StructuredTaskMemoryContext); ok {
 			result, retrievalErr := structured.BuildTaskContextResult(ctx, task)
 			if retrievalErr != nil { return domain.Session{}, fmt.Errorf("retrieve task memory context: %w", retrievalErr) }

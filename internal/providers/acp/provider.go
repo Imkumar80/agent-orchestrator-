@@ -276,8 +276,12 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	if !validNativeID(string(native)) {
 		return ref, failure("invalid_native_session_id", protocol.ErrProtocol)
 	}
-	if p.config.Model != "" {
-		if err = nativeSession.SetModel(startup, p.config.Model); err != nil {
+	model := p.config.Model
+	if request.Task.Model != "" {
+		model = request.Task.Model
+	}
+	if model != "" {
+		if err = nativeSession.SetModel(startup, model); err != nil {
 			return ref, err
 		}
 	}

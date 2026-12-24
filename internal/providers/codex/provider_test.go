@@ -1731,3 +1731,35 @@ func TestUsageReportsCompletedTurnTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestContinuationResumesThreadAndReportsOnlyNewTokens(t *testing.T) {
+	t.Setenv("CODEX_FAKE_MODE", "usage")
+	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0], Model: "configured"})
+	ref, err := provider.Start(context.Background(), ports.StartRequest{
+		SessionID: "continued",
+		Task:      domain.Task{ID: "task", Description: "retry", Provider: ProviderName, WorkingDirectory: t.TempDir(), CreatedAt: time.Now().UTC(), Model: "override"},
+		Continue:  &ports.Continuation{NativeProviderSessionID: "native-thread-test", PriorUsage: domain.TokenUsage{InputTokens: 1000, CachedInputTokens: 900, OutputTokens: 60, ReasoningOutputTokens: 30}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := provider.Subscribe(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Wait(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for event := range events {
+		output.Write(event.Payload)
+	}
+	want := `"args":["exec","resume","--json","--config","sandbox_mode=\"workspace-write\"","--config","approval_policy=\"never\"","--model","override","native-thread-test","-"]`
+	if !strings.Contains(output.String(), want) {
+		t.Fatalf("arguments not found: want %s in %s", want, output.String())
+	}
+	usage, found := provider.Usage(ref)
+	if !found || usage != (domain.TokenUsage{InputTokens: 200, CachedInputTokens: 100, CacheWriteInputTokens: 50, OutputTokens: 20}) {
+		t.Fatalf("Usage() = %+v, %v", usage, found)
+	}
+}

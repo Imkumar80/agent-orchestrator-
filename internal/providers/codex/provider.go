@@ -92,6 +92,7 @@ type processRun struct {
 	readerResults      chan readerResult
 	threadID           string
 	usage              *domain.TokenUsage
+	priorUsage         domain.TokenUsage
 	initialEventStatus string
 	lastEvent          time.Time
 	events             []domain.AgentEvent
@@ -223,7 +224,7 @@ func isExecutable(info os.FileInfo) bool {
 func (p *Provider) Name() domain.AgentProvider { return ProviderName }
 
 func (p *Provider) Capabilities() domain.AgentCapabilities {
-	return domain.AgentCapabilities{Streaming: true, Interruption: true, MemoryContext: true}
+	return domain.AgentCapabilities{Streaming: true, Interruption: true, MemoryContext: true, Continuation: true}
 }
 
 // executionPrompt keeps the user's task authoritative and labels retrieved
@@ -284,6 +285,9 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		ref: ref, cancelContext: cancel, done: make(chan struct{}), started: make(chan struct{}), cancelIntent: make(chan struct{}),
 		readerResults: make(chan readerResult, 2), subs: make(map[uint64]chan domain.AgentEvent),
 	}
+	if request.Continue != nil {
+		run.priorUsage = request.Continue.PriorUsage
+	}
 	p.mu.Lock()
 	if _, exists := p.runs[request.SessionID]; exists {
 		p.mu.Unlock()
@@ -301,9 +305,23 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		p.mu.Unlock()
 	}
 	args := append([]string(nil), p.commandArgs...)
-	args = append(args, "exec", "--json", "--cd", request.Task.WorkingDirectory, "--sandbox", p.config.Sandbox, "--config", fmt.Sprintf("approval_policy=%q", p.config.ApprovalPolicy))
-	if p.config.Model != "" {
-		args = append(args, "--model", p.config.Model)
+	if request.Continue != nil {
+		// `exec resume` has no --cd or --sandbox; the process directory and a
+		// config override set them instead.
+		args = append(args, "exec", "resume", "--json", "--config", fmt.Sprintf("sandbox_mode=%q", p.config.Sandbox))
+	} else {
+		args = append(args, "exec", "--json", "--cd", request.Task.WorkingDirectory, "--sandbox", p.config.Sandbox)
+	}
+	args = append(args, "--config", fmt.Sprintf("approval_policy=%q", p.config.ApprovalPolicy))
+	model := p.config.Model
+	if request.Task.Model != "" {
+		model = request.Task.Model
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if request.Continue != nil {
+		args = append(args, request.Continue.NativeProviderSessionID)
 	}
 	args = append(args, "-")
 	runtime := p.runtime
@@ -493,7 +511,8 @@ func (p *Provider) observeProtocolStart(run *processRun, line []byte) {
 }
 
 // observeUsage records the totals from turn.completed. One codex exec process
-// runs one turn, so the latest report is the total for the session.
+// runs one turn, so the latest report is the total for the session. A resumed
+// thread reports its running total, so the earlier sessions are subtracted.
 func observeUsage(run *processRun, line []byte) {
 	var event struct {
 		Type  string             `json:"type"`
@@ -503,7 +522,8 @@ func observeUsage(run *processRun, line []byte) {
 		return
 	}
 	run.mu.Lock()
-	run.usage = event.Usage
+	usage := event.Usage.Sub(run.priorUsage)
+	run.usage = &usage
 	run.mu.Unlock()
 }
 

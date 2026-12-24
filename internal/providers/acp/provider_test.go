@@ -517,12 +517,16 @@ func TestModelSelection(t *testing.T) {
 		{"switches model", "models", "cheap", "cheap"},
 		{"already selected", "models", "strong", "strong"},
 		{"no preference", "models", "", "strong"},
+		{"task overrides configuration", "models", "task:cheap", "cheap"},
 		{"not offered", "models", "imaginary", ""},
 		{"agent ignores change", "models-ignored", "cheap", ""},
 		{"agent has no selector", "", "cheap", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			p, out, request := fixture(t, test.mode, func(c *Config) { c.Model = test.model })
+			p, out, request := fixture(t, test.mode, func(c *Config) { c.Model = strings.TrimPrefix(test.model, "task:") })
+			if strings.HasPrefix(test.model, "task:") {
+				p.config.Model, request.Task.Model = "strong", p.config.Model
+			}
 			ref, err := p.Start(bounded(t), request)
 			if test.wantModel == "" {
 				var startup *ports.ProviderStartupError
