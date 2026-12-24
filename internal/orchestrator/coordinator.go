@@ -101,6 +101,12 @@ func (c *Coordinator) Execute(ctx context.Context, task domain.Task) (domain.Ses
 		}
 	}
 
+	// Memory lookup uses the task alone; the agent also gets its context.
+	execution := task
+	if task.Context != "" {
+		execution.Description += "\n\n" + task.Context
+		execution.Context = ""
+	}
 	var created domain.Session
 	var err error
 	// A continued conversation already received its memories.
@@ -109,13 +115,13 @@ func (c *Coordinator) Execute(ctx context.Context, task domain.Task) (domain.Ses
 			result, retrievalErr := structured.BuildTaskContextResult(ctx, task)
 			if retrievalErr != nil { return domain.Session{}, fmt.Errorf("retrieve task memory context: %w", retrievalErr) }
 			if starter, ok := c.sessions.(TraceableSessionStarter); ok {
-				created, err = starter.CreateAndStartWithMemory(ctx, task, result)
+				created, err = starter.CreateAndStartWithMemory(ctx, execution, result)
 			} else if result.Text != "" {
 				starter, ok := c.sessions.(ContextualSessionStarter)
 				if !ok { return domain.Session{}, errors.New("session starter cannot forward memory context") }
-				created, err = starter.CreateAndStartWithContext(ctx, task, result.Text)
+				created, err = starter.CreateAndStartWithContext(ctx, execution, result.Text)
 			} else {
-				created, err = c.sessions.CreateAndStart(ctx, task)
+				created, err = c.sessions.CreateAndStart(ctx, execution)
 			}
 			if err != nil { return created, fmt.Errorf("create and start session for task %q: %w", task.ID, err) }
 			return created, nil
@@ -129,12 +135,12 @@ func (c *Coordinator) Execute(ctx context.Context, task domain.Task) (domain.Ses
 			if !ok {
 				return domain.Session{}, errors.New("session starter cannot forward memory context")
 			}
-			created, err = starter.CreateAndStartWithContext(ctx, task, memoryContext)
+			created, err = starter.CreateAndStartWithContext(ctx, execution, memoryContext)
 		} else {
-			created, err = c.sessions.CreateAndStart(ctx, task)
+			created, err = c.sessions.CreateAndStart(ctx, execution)
 		}
 	} else {
-		created, err = c.sessions.CreateAndStart(ctx, task)
+		created, err = c.sessions.CreateAndStart(ctx, execution)
 	}
 	if err != nil {
 		return created, fmt.Errorf("create and start session for task %q: %w", task.ID, err)

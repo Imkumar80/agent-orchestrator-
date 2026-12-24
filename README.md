@@ -306,11 +306,16 @@ three attempts. Optional flags, placed before `--`:
 | `--attempts N` | Maximum attempts (default 3; 1 turns retries off). |
 | `--model NAME` | Model for the task. |
 | `--strong-model NAME` | Model for the last attempt. |
+| `--context` | Search the committed code for files and code names in the task, and give the agent up to about 2,500 tokens of matches. Works best when the task names a function or type; large files are not added whole. Uses no model. Off by default and still experimental. |
 | `--budget TOKENS` | Stop the agent once this many tokens are used, cached input included. Usage is known only after each model call, so the total can go over by a call or two. The unfinished work is kept but not tested. Agents that report tokens only at the end, currently all ACP agents, are checked between attempts instead, with a warning. |
 
 Codex runs in a sandbox that cannot write to your Go build cache, so it gets its own,
 shared by all runs, in `agent-orchestrator/agent-cache` under your user cache directory.
 It is safe to delete when no agent is running.
+
+Each finished run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
+directory: the task text, whether `--context` was on, its estimated size, the tokens used
+and the result. It stays on your computer, so you can compare runs with and without it.
 
 It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
 error unless the tests pass. Your checkout is not changed and nothing is committed
@@ -446,6 +451,7 @@ internal/orchestrator/Task coordination and planning
 internal/session/     Session lifecycle management
 internal/providers/   Provider registry and Codex adapter
 internal/api/         HTTP API and event streaming
+internal/codecontext/ Code search for run --context
 internal/cli/         HTTP client, commands, and terminal UI
 internal/storage/     SQLite persistence
 migrations/           Embedded database migrations

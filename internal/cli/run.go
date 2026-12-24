@@ -15,10 +15,11 @@ import (
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
+	"github.com/Imkumar80/agent-orchestrator-/internal/codecontext"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
-const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] -- TEST_COMMAND [ARGS...]"
+const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] [--context] -- TEST_COMMAND [ARGS...]"
 
 // maxFailureBytes limits how much test output is sent back to the agent.
 const maxFailureBytes = 4000
@@ -45,6 +46,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	strongModel := fs.String("strong-model", "", "model for the last attempt")
 	attempts := fs.Int("attempts", 3, "maximum attempts")
 	budget := fs.Int64("budget", 0, "stop the agent once this many tokens are used (0: no limit)")
+	withContext := fs.Bool("context", false, "search the code for names in the task and give the matches to the agent")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -99,12 +101,26 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		return err
 	}
 	fmt.Fprintf(r.Out, "Worktree  %s\nBranch    %s\n", worktree, branch)
+	started := time.Now()
+	record := runRecord{Time: started.UTC(), TaskID: id, Repository: root, Commit: base, Description: *description, Provider: name, Model: *model, StrongModel: *strongModel, Context: *withContext}
+	var found codecontext.Result
+	if *withContext {
+		if found, err = codecontext.Find(ctx, worktree, base, *description); err != nil {
+			return fmt.Errorf("find context (worktree kept at %s): %w", worktree, err)
+		}
+		record.ContextFiles, record.ContextTokens = found.Files, len(found.Text)/4
+		if found.Text == "" {
+			fmt.Fprintln(r.Out, "Context   none added; naming the function or type to change helps, because large files are not added whole")
+		} else {
+			fmt.Fprintf(r.Out, "Context   about %d tokens from %s\n", record.ContextTokens, strings.Join(found.Files, ", "))
+		}
+	}
 	canContinue := continues(ctx, c, name)
 
 	var failure error
 	var used domain.TokenUsage
 	usageKnown := true
-	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: worktree, Model: *model}
+	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: worktree, Model: *model, Context: found.Text}
 	for attempt := 1; ; attempt++ {
 		if attempt > 1 {
 			if task.ID, err = client.NewTaskID(); err != nil {
@@ -114,6 +130,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if attempt == *attempts && attempt > 1 && *strongModel != "" {
 			task.Model = *strongModel
 		}
+		record.Attempts = attempt
 		task.CreatedAt = time.Now().UTC()
 		response, err := c.CreateTask(ctx, task)
 		if err != nil {
@@ -198,12 +215,24 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if _, err := git(ctx, worktree, "clean", "-fdq"); err != nil {
 			return err
 		}
+		task.Context = "" // Out of date once the agent has changed the code.
 		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(output.String(), maxFailureBytes)
 		if canContinue {
 			task.ContinueSessionID = session.ID
 		} else {
 			task.Description = "Task: " + *description + "\n\nA previous attempt is already in the working directory. " + task.Description
 		}
+	}
+
+	record.Seconds = int(time.Since(started).Seconds())
+	record.TotalTokens, record.OutputTokens = used.Total(), used.OutputTokens
+	record.NewInput, record.CachedInput = used.InputTokens-used.CachedInputTokens, used.CachedInputTokens
+	record.TokensKnown, record.Passed = usageKnown, failure == nil
+	if failure != nil {
+		record.Error = failure.Error()
+	}
+	if err := appendRunRecord(filepath.Join(cache, "agent-orchestrator", "runs.jsonl"), record); err != nil {
+		fmt.Fprintf(r.Err, "warning: could not record this run: %v\n", err)
 	}
 
 	diff, err := git(ctx, worktree, "diff", "--cached", base)

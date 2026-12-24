@@ -16,6 +16,9 @@ type Task struct {
 	Provider         AgentProvider `json:"provider"`
 	WorkingDirectory string        `json:"working_directory"`
 	CreatedAt        time.Time     `json:"created_at"`
+	// Context is reference code for the agent. It is kept apart from the
+	// description so it does not affect which memories match.
+	Context string `json:"context,omitempty"`
 	// Model overrides the provider's configured model for this task.
 	Model string `json:"model,omitempty"`
 	// ContinueSessionID continues the conversation of an ended session.

@@ -173,7 +173,7 @@ type MemoryResultsResponse struct {
 
 func (c *Client) CreateTask(ctx context.Context, task domain.Task) (TaskResponse, error) {
 	var out TaskResponse
-	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory, "model": task.Model, "continue_session_id": task.ContinueSessionID}}
+	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory, "context": task.Context, "model": task.Model, "continue_session_id": task.ContinueSessionID}}
 	err := c.request(ctx, http.MethodPost, "/api/v1/tasks", body, &out)
 	return out, err
 }

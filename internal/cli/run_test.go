@@ -336,3 +336,73 @@ func TestRunStopsAgentAtBudget(t *testing.T) {
 		t.Fatalf("cancels = %d, output = %s", cancels, out.String())
 	}
 }
+
+func TestRunContextIsOptionalAndRecorded(t *testing.T) {
+	previous := runPollInterval
+	runPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { runPollInterval = previous })
+	for _, test := range []struct {
+		name, description string
+		flags             []string
+		wantFile          bool
+	}{
+		{"off by default", "fix code.txt", nil, false},
+		{"on", "fix code.txt", []string{"--context"}, true},
+		{"on, nothing found", "fix it", []string{"--context"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := runTestRepository(t)
+			var tasks []map[string]string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/health":
+					fmt.Fprint(w, `{"status":"ok"}`)
+				case r.URL.Path == "/api/v1/providers":
+					fmt.Fprint(w, `{"providers":[]}`)
+				case r.Method == http.MethodPost:
+					var body struct{ Task map[string]string }
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					tasks = append(tasks, body.Task)
+					content := []string{"bad", "fixed"}[min(len(tasks)-1, 1)]
+					if err := os.WriteFile(filepath.Join(body.Task["working_directory"], "code.txt"), []byte(content), 0o600); err != nil {
+						t.Error(err)
+					}
+					w.WriteHeader(http.StatusAccepted)
+					writeRunSession(w, domain.SessionRunning)
+				default:
+					writeRunSession(w, domain.SessionCompleted)
+				}
+			}))
+			defer server.Close()
+			var out strings.Builder
+			args := append([]string{"--server", server.URL, "run", "--description", test.description, "--repo", repo}, test.flags...)
+			if err := (Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}).Run(context.Background(), append(args, "--", os.Args[0], "-test.run=^TestRunGateHelper$")); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			if len(tasks) != 2 || strings.Contains(tasks[0]["context"], "--- code.txt lines 1-1\nbroken") != test.wantFile || tasks[1]["context"] != "" {
+				t.Fatalf("tasks = %v", tasks)
+			}
+			if tasks[0]["description"] != test.description {
+				t.Errorf("description changed: %q", tasks[0]["description"])
+			}
+			cache, err := os.UserCacheDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(cache, "agent-orchestrator", "runs.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record runRecord
+			if err := json.Unmarshal(data, &record); err != nil {
+				t.Fatalf("log is not one JSON line: %v: %s", err, data)
+			}
+			if record.Context != (test.flags != nil) || (record.ContextTokens > 0) != test.wantFile || (len(record.ContextFiles) == 1) != test.wantFile ||
+				!record.Passed || record.Attempts != 2 || record.TotalTokens != 240 || record.NewInput != 200 || record.OutputTokens != 40 || !record.TokensKnown {
+				t.Errorf("record = %+v", record)
+			}
+		})
+	}
+}
