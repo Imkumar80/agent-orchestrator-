@@ -77,6 +77,8 @@ func failureReason(err error, stop protocol.StopReason) string {
 		return "the agent does not offer the requested model"
 	case errors.Is(err, protocol.ErrModeUnavailable):
 		return "the agent does not offer the requested mode"
+	case errors.Is(err, protocol.ErrThinkingLevelUnavailable):
+		return "the agent does not offer the requested thinking level for this model"
 	case errors.Is(err, protocol.ErrUnsupported):
 		return "the agent does not support the configured auth_method_id or load_session_id"
 	case errors.Is(err, protocol.ErrVersionMismatch):

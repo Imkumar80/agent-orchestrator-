@@ -1,0 +1,25 @@
+{
+  "name": "antigravity",
+  "display_name": "Google Antigravity",
+  "runtime": "antigravity",
+  "login": "none",
+  "transport": "stdio",
+  "executable": "C:/Users/YOU/AppData/Local/agy/bin/agy.exe",
+  "args": ["acp", "--process-per-session", "--disable-telemetry"],
+  "directory": "",
+  "environment": {
+    "HOME": "C:/tools/antigravity/home",
+    "USERPROFILE": "C:/tools/antigravity/home",
+    "APPDATA": "C:/tools/antigravity/home/AppData/Roaming",
+    "LOCALAPPDATA": "C:/tools/antigravity/home/AppData/Local"
+  },
+  "startup_timeout": "60s",
+  "shutdown_timeout": "15s",
+  "drain_timeout": "5s",
+  "event_timeout": "1s",
+  "buffer": 256,
+  "model": "gemini-4-hydrogen",
+  "mode": "default",
+  "thinking_level": "low",
+  "permission_policy": "deny"
+}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
@@ -211,5 +212,25 @@ func TestEachRuntimeGetsItsOwnLaunchSettings(t *testing.T) {
 				t.Errorf("%s was launched with %q, want %q", name, ref.NativeProviderSessionID, want)
 			}
 		}
+	}
+}
+
+// The composition agent offers no thinking levels, so a passed-on level is refused.
+func TestConfiguredThinkingLevelReachesTheAgent(t *testing.T) {
+	b, err := events.NewBroker(events.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Shutdown()
+	cfg := config.Config{ACP: &config.ACPProcess{Name: "antigravity", Executable: os.Args[0], Args: []string{"-test.run=^TestConfiguredACPAgent$"}, Environment: map[string]string{"ORCH_COMPOSITION_AGENT": "1", "GORACE": "atexit_sleep_ms=0"}, ThinkingLevel: "low"}}
+	p, err := configuredProvider(cfg, "antigravity", b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = p.Start(ctx, ports.StartRequest{SessionID: "s", Task: domain.Task{ID: "t", Description: "d", Provider: "antigravity", WorkingDirectory: t.TempDir(), CreatedAt: time.Now()}})
+	if !errors.Is(err, protocol.ErrThinkingLevelUnavailable) {
+		t.Fatalf("Start() error = %v", err)
 	}
 }

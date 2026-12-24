@@ -22,7 +22,7 @@ func probeFake(t *testing.T, rich string, change func(*config.ACPProcess)) Provi
 
 func TestProbeReportsWhatTheAgentAdvertises(t *testing.T) {
 	p := probeFake(t, "1", nil)
-	want := &ACPAgent{Runtime: "fake-agent", Name: "fake", Version: "3", Modes: []string{"ask", "write[2J"}, Mode: "ask", Models: []string{"small", "large"}, Model: "small", LoadSession: true, SessionCapabilities: []string{"close", "list"}, Streaming: baseline, Cancellation: baseline, Permissions: baseline, TokenUsage: notAdvertised}
+	want := &ACPAgent{Runtime: "fake-agent", Name: "fake", Version: "3", Modes: []string{"ask", "write[2J"}, Mode: "ask", Models: []string{"small", "large"}, Model: "small", ThinkingLevels: []string{}, LoadSession: true, SessionCapabilities: []string{"close", "list"}, Streaming: baseline, Cancellation: baseline, Permissions: baseline, TokenUsage: notAdvertised}
 	if !reflect.DeepEqual(p.ACP, want) {
 		t.Errorf("got %+v", p.ACP)
 	}
@@ -59,5 +59,39 @@ func TestCodexLoginSaysNothingAboutAnotherRuntime(t *testing.T) {
 		if p.Authentication.State != state || p.CanSubmit != (state == "authenticated") {
 			t.Errorf("runtime %q: %+v", runtime, p)
 		}
+	}
+}
+
+// The fake exits on a prompt, so a passing probe also shows that none was sent.
+func TestProbeChecksThinkingLevelForTheConfiguredModel(t *testing.T) {
+	for _, test := range []struct {
+		model, level, missing string
+		levels                []string
+	}{
+		{"large", "low", "", []string{"low", "high"}},
+		{"large", "ultra", "thinking level", []string{"low", "high"}},
+		{"", "low", "thinking level", []string{}},
+		{"huge", "low", "model", []string{}},
+		{"large", "", "", []string{}},
+	} {
+		p := probeFake(t, "", func(d *config.ACPProcess) {
+			d.Model, d.ThinkingLevel, d.Environment["ORCH_READINESS_THINKING"] = test.model, test.level, "1"
+		})
+		if p.Session.State != "initialized" || !reflect.DeepEqual(p.ACP.ThinkingLevels, test.levels) || p.ACP.Model != "small" {
+			t.Errorf("%+v: session %+v, agent %+v", test, p.Session, p.ACP)
+		}
+		if test.missing == "" && p.Configuration.State != "configured" || test.missing != "" && !strings.Contains(p.Configuration.Remediation, "configured "+test.missing+",") {
+			t.Errorf("%+v: %+v", test, p.Configuration)
+		}
+	}
+}
+
+// Creating a session is not evidence of a login, and nothing else checks this one.
+func TestAntigravityLoginIsReportedAsUnknown(t *testing.T) {
+	t.Setenv("ORCH_READINESS_HELPER", "1")
+	t.Setenv("ORCH_READINESS_AUTH", "yes")
+	p := probeFake(t, "1", func(d *config.ACPProcess) { d.Name, d.Runtime, d.Login = "antigravity", "antigravity", "none" })
+	if p.Session.State != "initialized" || p.Authentication.State != "unknown" || p.CanSubmit || p.Ready || !strings.Contains(p.Authentication.Remediation, "cannot be checked here") {
+		t.Errorf("%+v", p)
 	}
 }

@@ -4,8 +4,9 @@ All settings are described in [acp-runtime-configuration.md](acp-runtime-configu
 
 Tested on 2026-12-24, on Windows 11 with Node 22.13.1: `@agentclientprotocol/codex-acp`
 2.18.0, logged in through the Codex CLI, with the model `gpt-6-luna`.
-Claude was tested on the same day; see [Claude](#claude). No other ACP agent has been
-run with this project.
+Claude was tested on the same day; see [Claude](#claude). Google Antigravity has run two
+small tasks; see [Antigravity](#antigravity). No other ACP agent has been run with this
+project.
 
 ## Set up
 
@@ -122,6 +123,93 @@ a command (its processes ended, and the session was `interrupted` after the rest
 and that with both adapters configured, each received only its own login variables.
 Not verified: retries, loading an earlier session, large tasks, and Linux.
 
+## Antigravity
+
+Google's Antigravity CLI speaks ACP itself. Tested on 2026-12-25 with version 1.6.2, on
+Windows only, with a personal Google account, Gemini Hydrogen, low thinking and `default`
+mode. **Two small tasks were run, so treat it as experimental.**
+
+### Install and sign in
+
+1. Install it with [Google's instructions](https://antigravity.google/docs/cli/install).
+   The installer fetches the current version, which may not be the tested one, and
+   normally puts it in `%LOCALAPPDATA%\agy\bin`. The tests used the standalone 1.6.2
+   executable, not an installed copy.
+2. Run `agy` once in a terminal and sign in with Google. Never put a key or token in the
+   configuration.
+
+### Configure and run
+
+1. Create a separate home folder for the agent. Without it, the agent uses your own
+   Antigravity settings, which may allow commands without asking.
+
+   ```powershell
+   New-Item -ItemType Directory -Force C:/tools/antigravity/home/AppData/Roaming, C:/tools/antigravity/home/AppData/Local
+   ```
+
+2. Copy `configs/antigravity-acp.example.json` and replace `YOU` in its `executable` path.
+   `(Get-Command agy).Source` shows the right path in a new terminal.
+3. Start the server, then check the connection and run a task from another terminal.
+   `doctor --probe` calls no model, but it starts Antigravity, which may
+   [refresh your Google login](#the-google-login).
+
+   ```powershell
+   $env:ORCHESTRATOR_ENABLED_PROVIDERS = "codex,antigravity"
+   $env:ORCHESTRATOR_ACP_CONFIG = Get-Content -Raw my-antigravity-acp.json
+   $env:ORCHESTRATOR_WORKSPACE = "C:/path/to/your/repository"  # doctor --probe needs it
+   go run ./cmd/orchestrator serve
+   # In another terminal:
+   go run ./cmd/orchestrator doctor --probe
+   go run ./cmd/orchestrator run --provider antigravity --description "Fix ..." -- go test ./...
+   ```
+
+`thinking_level` can be `low`, `medium`, `high` or `xhigh`. Without it, Antigravity used
+`high`, which costs more tokens. `model` can be `gemini-4-hydrogen` or `gemini-helium`.
+
+### Permissions
+
+The example uses `deny`, so **the agent can answer but not edit**. For coding tasks set
+`permission_policy` to `allow_edits`; commands are still refused.
+
+| Antigravity mode | The agent's description |
+|---|---|
+| `default` | Asks before edits and commands |
+| `accept-edits` | Approves workspace edits without asking |
+| `auto` | Approves edits and commands it considers safe. Not recommended here. |
+| `plan` | Plans before executing |
+
+In the two tasks, `default` asked before an edit and before a command.
+
+### The Google login
+
+On Windows, Antigravity keeps its login in Windows Credential Manager, as
+`gemini:antigravity`.
+
+- **It can renew that login by itself whenever it starts**, including for `doctor --probe`.
+  This was seen in a test: the saved token had expired and was replaced.
+- `permission_policy` cannot prevent this. Antigravity does not ask.
+- The separate home folder does not isolate the login. Antigravity was signed in even with
+  an empty one. Any program running as your Windows user may be able to use it.
+- The orchestrator never reads, copies or stores this login. `doctor` cannot check it and
+  reports `auth=unknown`.
+- Antigravity writes logs in its home folder, and they contain your account's email
+  address. Do not share them.
+
+### What was verified
+
+| Behaviour | Real Antigravity | Fake agent |
+|---|---|---|
+| Handshake, session, model selection | Yes | Yes |
+| Streaming, tokens at the end of a turn | Yes | Yes |
+| An edit approved and a command refused; task passes its tests | Yes | Yes |
+| Cancel during a reply: `interrupted` in 0.1 s, processes ended, tokens reported | Yes | Yes |
+| `thinking_level` | Same request sent by a test program, not yet by this setting | Yes |
+| `doctor --probe`, using this setting | No | Yes |
+| Cancel during a command or an edit | No | No |
+| Failed tests, retries, `accept`, server crash, large tasks, other agents at the same time, Linux | No | Partly |
+
+It is also not known whether `--disable-telemetry` turns off all telemetry.
+
 ## Limits
 
 - The agent reports tokens at the end of a turn. `--budget` therefore stops ACP runs
@@ -137,6 +225,11 @@ Not verified: retries, loading an earlier session, large tasks, and Linux.
 | `the agent does not offer the requested model` or `mode` | Use a value that the agent and your account offer |
 | `... permission request(s) ... were not granted` or `were refused by policy` | Use a mode that fits the task, or `allow_edits` |
 | The model is not supported with your account | Set `model`; the bridge otherwise uses your Codex default |
+| `the agent does not offer the requested thinking level for this model` | Use a level that `doctor --probe` lists, or remove `thinking_level` |
+| Antigravity: `doctor` shows `auth=unknown` | Expected; its login cannot be checked. `run` still works, but the dashboard lets you select it only after `doctor --test-model antigravity --confirm-cost`, which uses tokens |
+| `ACP executable_lookup_failed` | The `executable` path is wrong; correct it |
+| Antigravity does not start, or its session fails | Run `agy` in a terminal and sign in again |
+| Antigravity answers but changes nothing | Set `permission_policy` to `allow_edits` |
 | A `.cmd` or `.bat` executable is rejected | Use `node.exe` with the script's path in `args` |
 
 ## Repeat the real test

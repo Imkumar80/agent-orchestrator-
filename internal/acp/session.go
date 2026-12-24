@@ -130,8 +130,18 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 	return s.client.transport.Call(ctx, "session/set_mode", map[string]string{"sessionId": string(s.id), "modeId": mode}, nil)
 }
 
-// Offers returns what the agent advertised for "model" or "mode" when the
-// session was created, and the current value. Nothing means it advertised none.
+// SetThinkingLevel selects an advertised level. Select the model first, because
+// it decides which levels exist. Like SetModel, it never falls back to another.
+func (s *Session) SetThinkingLevel(ctx context.Context, level string) error {
+	option, ok := findOption(s.result.ConfigOptions, "thought_level")
+	if !ok {
+		return fmt.Errorf("%w: agent offers no thinking levels", ErrThinkingLevelUnavailable)
+	}
+	return s.setOption(ctx, option, "thought_level", level, ErrThinkingLevelUnavailable)
+}
+
+// Offers returns what the agent last advertised for "model", "mode" or
+// "thought_level", and the current value. Nothing means it advertised none.
 func (s *Session) Offers(category string) (values []string, current string) {
 	if option, ok := findOption(s.result.ConfigOptions, category); ok {
 		return option.values(), option.current()

@@ -84,8 +84,8 @@ Run it only after deciding to approve that usage:
 
 Readiness evidence is scoped to this daemon and deployment, not a permanent model
 entitlement. The test checks a completed provider task; it is not an exhaustive
-model/tool certification. Claude and Codex have completed real tasks through ACP, with
-the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
+model/tool certification. Claude and Codex have completed real tasks through ACP, and
+Google Antigravity two small ones (experimental), with the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
 OpenCode/Hermes live compatibility is not claimed.
 
 The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
@@ -509,7 +509,7 @@ Events are live-only and held in memory. They are not replayed after reconnect o
 
 ## Current limitations
 
-- Codex is built in. The generic ACP adapter has been verified with one real agent, codex-acp 2.18.0 on Windows ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
+- Codex is built in. The generic ACP adapter has been verified on Windows only: with codex-acp 2.18.0, claude-agent-acp 0.119.2 and, in two small tasks, Antigravity CLI 1.6.2 ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
 - The optional API token is all-or-nothing: there are no users, roles or TLS. Do not expose the API to an untrusted network.
 - `/health` checks process liveness only, not readiness.
 - Session state is persisted in SQLite, but event history is not.

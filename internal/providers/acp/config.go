@@ -69,6 +69,7 @@ type Config struct {
 	LoadSessionID     protocol.SessionID // Explicit conversation load on a NEW task.
 	Model             string             // Must be offered by the agent; empty keeps its default.
 	Mode              string             // Must be offered by the agent; empty keeps its default.
+	ThinkingLevel     string             // Must be offered for the selected model; empty keeps the default.
 	Publisher         ports.EventPublisher
 }
 

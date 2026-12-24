@@ -69,6 +69,8 @@ type ACPProcess struct {
 	LoadSessionID   string            `json:"load_session_id,omitempty"`
 	Model           string            `json:"model,omitempty"`
 	Mode            string            `json:"mode,omitempty"`
+	// ThinkingLevel must be one the agent offers for the model. Empty keeps the default.
+	ThinkingLevel string `json:"thinking_level,omitempty"`
 	// PermissionPolicy answers the agent's permission requests: "deny" (default)
 	// or "allow_edits".
 	PermissionPolicy string `json:"permission_policy,omitempty"`
@@ -153,6 +155,10 @@ func parseACP(raw string, enabled []domain.AgentProvider) (*ACPProcess, error) {
 	}
 	if c.Runtime != "" && !runtimeName.MatchString(c.Runtime) {
 		return nil, errors.New("ACP runtime must be a short name of letters, digits, dots, dashes or underscores")
+	}
+	// Agents name their own levels, so only the agent can say which ones exist.
+	if c.ThinkingLevel != "" && !runtimeName.MatchString(c.ThinkingLevel) {
+		return nil, errors.New("ACP thinking_level must be a short name such as low, medium or high")
 	}
 	if c.Transport != "" && c.Transport != "stdio" {
 		return nil, errors.New(`ACP transport must be "stdio"; no other transport is implemented`)

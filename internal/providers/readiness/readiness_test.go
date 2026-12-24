@@ -65,6 +65,11 @@ func TestReadinessACPAgent(t *testing.T) {
 				result = map[string]any{"sessionId": "controlled-native", "modes": map[string]any{"currentModeId": "ask", "availableModes": []any{map[string]any{"id": "ask", "name": "Ask"}, map[string]any{"id": "write\x1b[2J", "name": "Write"}}},
 					"configOptions": []any{map[string]any{"id": "m", "category": "model", "type": "select", "currentValue": "small", "options": []any{map[string]any{"group": "all", "options": []any{map[string]any{"value": "small"}, map[string]any{"value": "large"}}}}}}}
 			}
+			if os.Getenv("ORCH_READINESS_THINKING") == "1" {
+				result = map[string]any{"sessionId": "controlled-native", "configOptions": thinkingOptions("small")}
+			}
+		case "session/set_config_option":
+			result = map[string]any{"configOptions": thinkingOptions("large")}
 		default:
 			os.Exit(4)
 		}
@@ -73,6 +78,15 @@ func TestReadinessACPAgent(t *testing.T) {
 		}
 	}
 	os.Exit(0)
+}
+
+// thinkingOptions offers thinking levels for the model "large" only.
+func thinkingOptions(model string) []any {
+	options := []any{map[string]any{"id": "model", "category": "model", "type": "select", "currentValue": model, "options": []any{map[string]any{"value": "small"}, map[string]any{"value": "large"}}}}
+	if model == "large" {
+		options = append(options, map[string]any{"id": "effort", "category": "thought_level", "type": "select", "currentValue": "high", "options": []any{map[string]any{"value": "low"}, map[string]any{"value": "high"}}})
+	}
+	return options
 }
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 func TestCodexAuthenticationUsesKnownStatusAndNoModel(t *testing.T) {
