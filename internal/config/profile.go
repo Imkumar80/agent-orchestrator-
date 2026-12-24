@@ -182,7 +182,7 @@ func ProfileLookup(lookup func(string) (string, bool)) (func(string) (string, bo
 	}
 	selected := map[string]bool{}
 	for _, name := range strings.Split(effective, ",") {
-		selected[strings.TrimSpace(name)] = true
+		selected[strings.ToLower(strings.TrimSpace(name))] = true
 	}
 	for _, v := range p.Providers {
 		if !selected[string(v.Name)] {

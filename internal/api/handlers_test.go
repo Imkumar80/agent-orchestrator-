@@ -73,7 +73,7 @@ func TestCreateTaskRejectsMalformedAndInvalidRequests(t *testing.T) {
 		{"unknown field", "application/json", `{"task":{"id":"x","extra":true}}`, http.StatusBadRequest, "invalid_request"},
 		{"wrong content type", "text/plain", `{}`, http.StatusBadRequest, "invalid_request"},
 		{"invalid task", "application/json", `{"task":{"id":"x","description":" ","provider":"codex","working_directory":"C:/repo"}}`, http.StatusBadRequest, "invalid_request"},
-		{"unsupported provider", "application/json", `{"task":{"id":"x","description":"do work","provider":"unknown","working_directory":"C:/repo"}}`, http.StatusUnprocessableEntity, "unsupported_provider"},
+		{"unsupported provider", "application/json", `{"task":{"id":"x","description":"do work","provider":"Not valid","working_directory":"C:/repo"}}`, http.StatusUnprocessableEntity, "unsupported_provider"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

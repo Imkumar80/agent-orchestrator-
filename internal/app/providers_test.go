@@ -173,6 +173,7 @@ func TestCodexUsesACPOnlyWhenConfigured(t *testing.T) {
 
 func TestEachRuntimeGetsItsOwnLaunchSettings(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "key")
+	withLogin := func(c config.ACPProcess, login string) config.ACPProcess { c.Login = login; return c }
 	b, err := events.NewBroker(events.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +189,9 @@ func TestEachRuntimeGetsItsOwnLaunchSettings(t *testing.T) {
 		{[]config.ACPProcess{definition("codex", "", "one"), definition("hermes", "example", "two")}, map[domain.AgentProvider]string{"codex": "one|one|key", "hermes": "two|two|"}},
 		// Another program under the name codex must not get the Codex login.
 		{[]config.ACPProcess{definition("codex", "example", "three")}, map[domain.AgentProvider]string{"codex": "three|three|"}},
+		// A name or runtime that merely looks like Codex implies nothing; only login does.
+		{[]config.ACPProcess{definition("codex-2", "codex-acp", "four"), withLogin(definition("my-agent", "", "five"), "codex"), withLogin(definition("other", "", "six"), "claude"), withLogin(definition("codex", "", "seven"), "none")},
+			map[domain.AgentProvider]string{"codex-2": "four|four|", "my-agent": "five|five|key", "other": "six|six|", "codex": "seven|seven|"}},
 	} {
 		for name, want := range test.want {
 			p, err := configuredProvider(config.Config{ACPProviders: test.definitions}, name, b)

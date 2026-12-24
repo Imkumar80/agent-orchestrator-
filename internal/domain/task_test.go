@@ -41,7 +41,7 @@ func TestTaskValidate(t *testing.T) {
 		{
 			name: "unsupported provider",
 			change: func(task *Task) {
-				task.Provider = "unknown"
+				task.Provider = "Not valid"
 			},
 			wantErr: ErrUnsupportedProvider,
 		},

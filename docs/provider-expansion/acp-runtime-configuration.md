@@ -10,8 +10,10 @@ profile accepts the same object as `acp`.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | Required | Provider name used by tasks: `codex`, `claude`, `opencode`, `hermes` or `openclaw`. The database accepts no others. |
-| `runtime` | Empty | Which program this really is. Set it when the program is not the one `name` suggests; see below. |
+| `name` | Required | Identifies the agent in tasks, commands and the database. Any name works: up to 40 lowercase letters, digits and single dashes, starting with a letter. Capitals and surrounding spaces are corrected; other characters are refused. |
+| `display_name` | Empty | Shown next to `name`. It never identifies the agent. |
+| `runtime` | Empty | Label for the program behind the name, shown by `doctor` |
+| `login` | See below | Whose login the agent uses: `codex`, `claude` or `none` |
 | `executable` | Required | Path, or a name on `PATH`. Not a `.cmd` or `.bat` file. |
 | `args` | None | Passed exactly as written, without a shell |
 | `environment` | None | Added to, or replacing, inherited variables. Do not store secrets here. |
@@ -25,12 +27,22 @@ profile accepts the same object as `acp`.
 | `auth_method_id` | None | Advertised ACP login method to use |
 | `load_session_id` | None | Earlier conversation to load, if the agent supports it |
 
-## Runtime and login
+Names must be unique after correction. A name must also be listed in
+`ORCHESTRATOR_ENABLED_PROVIDERS`, and an enabled name other than `codex` needs a
+definition.
 
-Agents named `codex` or `claude` may see secret-looking variables of that login, such
-as `OPENAI_API_KEY`. When `runtime` names a program other than `codex-acp` or
-`claude-agent-acp`, it does not get them, and `doctor` does not check that login. An
-empty `runtime` means the program is what `name` says.
+## Login
+
+Agents do not inherit variables whose names look like secrets. `login` makes an
+exception for one login: `codex` passes on `CODEX_*` and `OPENAI_*`, and `claude`
+passes on `ANTHROPIC_*` and `CLAUDE_*`. `doctor` then checks that login too.
+
+A custom agent gets no login unless you set one, whatever its name or runtime. For
+older configurations only, the names `codex` and `claude` still imply their login when
+`runtime` is empty, `codex-acp` or `claude-agent-acp`. Set `"login": "none"` to stop that.
+
+To pass on one other secret variable, list it in `ORCHESTRATOR_AGENT_ENV`. That applies
+to **all** agents.
 
 ## Working example: Codex
 
@@ -51,13 +63,14 @@ This is `configs/codex-acp.example.json` in short. Definitions without `runtime`
 
 ## Hypothetical example
 
-**This program does not exist.** It shows the format only. It borrows the unused name
-`hermes`, so tasks select it with `--provider hermes`.
+**This program does not exist.** It shows the format only.
 
 ```json
 {
-  "name": "hermes",
-  "runtime": "example-agent",
+  "name": "example-agent",
+  "display_name": "Example Agent",
+  "runtime": "example-cli",
+  "login": "none",
   "transport": "stdio",
   "executable": "C:/tools/example-agent/example-agent.exe",
   "args": ["serve", "--acp"],
@@ -65,6 +78,18 @@ This is `configs/codex-acp.example.json` in short. Definitions without `runtime`
   "permission_policy": "deny"
 }
 ```
+
+```powershell
+$env:ORCHESTRATOR_ENABLED_PROVIDERS = "codex,example-agent"
+$env:ORCHESTRATOR_ACP_CONFIG = Get-Content -Raw example-agent.json
+go run ./cmd/orchestrator serve
+# In another terminal:
+go run ./cmd/orchestrator run --provider example-agent --description "Fix ..." -- go test ./...
+```
+
+Without a known login, `doctor` reports authentication as `unknown`, and the dashboard
+lists the agent but does not let you select it until a model test has passed
+(`doctor --test-model example-agent`, which may cost money). `run` does not wait for that.
 
 ## What an agent supports
 
@@ -79,3 +104,9 @@ shows what the agent advertises, and reports an error if the configured `mode` o
 | Token usage | Not advertised. If an agent never reports it, tokens stay blank and `run --budget` stops after the first attempt with a warning. |
 
 Session features other than loading are shown but not used by the orchestrator.
+
+## Database upgrade
+
+Custom names need migration 0009, which runs when the server starts. It keeps all
+sessions, memories and traces, but older builds cannot open the database afterwards.
+Copy the database file first if you may go back.

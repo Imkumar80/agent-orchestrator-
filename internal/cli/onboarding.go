@@ -101,7 +101,7 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 		return err
 	}
 	for {
-		fmt.Fprintln(r.Out, "Providers: codex (built in, or ACP), claude/opencode/hermes/openclaw (configured ACP subprocess; runtime compatibility must be verified separately). Enter skip to finish or save an incomplete setup.")
+		fmt.Fprintln(r.Out, "Providers: codex (built in, or ACP), claude/opencode/hermes/openclaw or a name of your own (configured ACP subprocess; runtime compatibility must be verified separately). Enter skip to finish or save an incomplete setup.")
 		nameText, e := ask("Provider", "skip")
 		if e != nil {
 			return e
@@ -109,9 +109,9 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 		if nameText == "skip" {
 			break
 		}
-		name := domain.AgentProvider(nameText)
-		if name.Validate() != nil {
-			fmt.Fprintln(r.Out, "Unsupported provider name; choose a listed identifier.")
+		name, e := domain.ParseAgentProvider(nameText)
+		if e != nil {
+			fmt.Fprintln(r.Out, "Invalid provider name; use lowercase letters, digits and single dashes, starting with a letter.")
 			continue
 		}
 		defaultExecutable := nameText
@@ -427,7 +427,7 @@ func (r Runner) doctorOptions(ctx context.Context, c *client.Client, args []stri
 	return r.printDiagnostics(report)
 }
 func printProvider(w io.Writer, p readiness.Provider) {
-	fmt.Fprintf(w, "%s: executable=%s configuration=%s auth=%s session=%s model=%s ready=%t\n", p.Name, p.Installed.State, p.Configuration.State, p.Authentication.State, p.Session.State, p.Model.State, p.Ready)
+	fmt.Fprintf(w, "%s: executable=%s configuration=%s auth=%s session=%s model=%s ready=%t\n", p.Label(), p.Installed.State, p.Configuration.State, p.Authentication.State, p.Session.State, p.Model.State, p.Ready)
 	for _, v := range []readiness.Fact{p.Installed, p.Configuration, p.Authentication, p.Session, p.Model} {
 		if v.Remediation != "" {
 			fmt.Fprintln(w, "  "+v.Remediation)

@@ -1,7 +1,5 @@
 package domain
 
-import "fmt"
-
 // AgentProvider identifies an agent execution provider without exposing its SDK.
 type AgentProvider string
 
@@ -13,24 +11,15 @@ const (
 	ProviderOpenClaw AgentProvider = "openclaw"
 )
 
-// SupportedProviders returns the provider identifiers recognized by the domain.
-func SupportedProviders() []AgentProvider {
+// KnownProviders returns the names that listings show even when they are not
+// configured. Any other valid name can be configured too.
+func KnownProviders() []AgentProvider {
 	return []AgentProvider{
 		ProviderCodex,
 		ProviderClaude,
 		ProviderOpenCode,
 		ProviderHermes,
 		ProviderOpenClaw,
-	}
-}
-
-// Validate reports whether p is one of the providers selectable by the system.
-func (p AgentProvider) Validate() error {
-	switch p {
-	case ProviderCodex, ProviderClaude, ProviderOpenCode, ProviderHermes, ProviderOpenClaw:
-		return nil
-	default:
-		return fmt.Errorf("%w: %q", ErrUnsupportedProvider, p)
 	}
 }
 

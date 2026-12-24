@@ -83,7 +83,7 @@ func TestRegistryGetMissingProvider(t *testing.T) {
 
 func TestRegistryRejectsUnsupportedProvider(t *testing.T) {
 	registry := NewRegistry()
-	err := registry.Register(&mockProvider{name: "unknown"})
+	err := registry.Register(&mockProvider{name: "Not valid"})
 	if !errors.Is(err, domain.ErrUnsupportedProvider) {
 		t.Fatalf("Register() error = %v, want domain.ErrUnsupportedProvider", err)
 	}

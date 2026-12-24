@@ -66,14 +66,22 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if *attempts < 1 || *budget < 0 {
 		return errors.New("--attempts must be at least 1 and --budget must not be negative")
 	}
-	name := domain.AgentProvider(*provider)
-	if err := name.Validate(); err != nil {
+	name, err := domain.ParseAgentProvider(*provider)
+	if err != nil {
 		return err
 	}
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if _, err := c.Health(healthCtx); err != nil {
 		return fmt.Errorf("server at %s is unreachable; start it with 'agent-orchestrator serve'", c.BaseURL())
+	}
+	// A mistyped name is well-formed, so ask before a worktree is created for it.
+	available, canContinue, err := lookUp(ctx, c, name)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return fmt.Errorf("provider %q is not enabled on the server; see 'agent-orchestrator provider list'", name)
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -125,7 +133,6 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			fmt.Fprintf(r.Out, "Context   about %d tokens from %s\n", record.ContextTokens, strings.Join(found.Files, ", "))
 		}
 	}
-	canContinue := continues(ctx, c, name)
 
 	var failure error
 	var used domain.TokenUsage
@@ -287,19 +294,19 @@ func dropUnstaged(ctx context.Context, worktree string) error {
 	return err
 }
 
-// continues reports whether the provider can continue an ended conversation.
-// If that is unknown, retries start a new one, which every provider supports.
-func continues(ctx context.Context, c *client.Client, name domain.AgentProvider) bool {
+// lookUp reports whether the server has the provider and whether that can
+// continue an ended conversation. Otherwise retries start a new one.
+func lookUp(ctx context.Context, c *client.Client, name domain.AgentProvider) (available, continues bool, err error) {
 	providers, err := c.ListProviders(ctx)
 	if err != nil {
-		return false
+		return false, false, err
 	}
 	for _, p := range providers {
-		if p.Name == name && p.Capabilities != nil {
-			return p.Capabilities.Continuation
+		if p.Name == name {
+			return p.Available, p.Capabilities != nil && p.Capabilities.Continuation, nil
 		}
 	}
-	return false
+	return false, false, nil
 }
 
 // clip keeps the start and the end of long output, where failures usually are.

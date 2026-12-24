@@ -148,7 +148,7 @@ func (m Model) renderOperations(width int) string {
 	case ScreenProviders, ScreenDoctor:
 		rows = append(rows, fmt.Sprintf("Server %s | DB %s | Workspace %s | Daemon %s", s.report.Server.State, s.report.Database.State, s.report.Workspace.State, s.report.Daemon.State))
 		for _, p := range s.report.Providers {
-			rows = append(rows, "", string(p.Name)+fmt.Sprintf("  ready=%t", p.Ready), "Executable: "+p.Installed.State+"  Configuration: "+p.Configuration.State, "Authentication: "+p.Authentication.State, "Session: "+p.Session.State+"  Model: "+p.Model.State)
+			rows = append(rows, "", p.Label()+fmt.Sprintf("  ready=%t", p.Ready), "Executable: "+p.Installed.State+"  Configuration: "+p.Configuration.State, "Authentication: "+p.Authentication.State, "Session: "+p.Session.State+"  Model: "+p.Model.State)
 			for _, fact := range []readiness.Fact{p.Installed, p.Authentication, p.Session, p.Model} {
 				if fact.Remediation != "" {
 					rows = append(rows, "  "+fact.Remediation)

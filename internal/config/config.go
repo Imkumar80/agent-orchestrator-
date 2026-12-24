@@ -150,8 +150,8 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	seen := make(map[domain.AgentProvider]struct{})
 	for _, item := range strings.Split(providersValue, ",") {
-		provider := domain.AgentProvider(strings.TrimSpace(item))
-		if err := provider.Validate(); err != nil {
+		provider, err := domain.ParseAgentProvider(item)
+		if err != nil {
 			return Config{}, fmt.Errorf("parse %s: %w", EnvEnabledProviders, err)
 		}
 		if _, exists := seen[provider]; exists {

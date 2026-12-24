@@ -33,6 +33,7 @@ type Fact struct {
 }
 type Provider struct {
 	Name           domain.AgentProvider `json:"name"`
+	DisplayName    string               `json:"display_name,omitempty"`
 	Installed      Fact                 `json:"installed"`
 	Configuration  Fact                 `json:"configuration"`
 	Authentication Fact                 `json:"authentication"`
@@ -107,6 +108,17 @@ func printables(values []string) []string {
 		result = append(result, printable(value))
 	}
 	return result
+}
+
+// Label shows the name that commands accept, then the display name if there is one.
+func (p Provider) Label() string { return Label(p.Name, &p) }
+
+// Label is for listings in which readiness may be missing.
+func Label(name domain.AgentProvider, p *Provider) string {
+	if p == nil || p.DisplayName == "" {
+		return string(name)
+	}
+	return string(name) + " (" + p.DisplayName + ")"
 }
 
 type Report struct {
@@ -202,7 +214,11 @@ func (s *Service) Report(ctx context.Context, probe bool) Report {
 		if _, err := exec.LookPath(draft.Executable); err == nil {
 			installed.State = "installed"
 		}
-		r.Providers = append(r.Providers, Provider{Name: draft.Name, Installed: installed, Configuration: Fact{State: "disabled", Remediation: "Resume setup to configure and enable this provider."}, Authentication: Fact{State: "unknown"}, Session: Fact{State: "unverified"}, Model: Fact{State: "unverified"}})
+		display := ""
+		if draft.ACP != nil {
+			display = draft.ACP.DisplayName
+		}
+		r.Providers = append(r.Providers, Provider{Name: draft.Name, DisplayName: display, Installed: installed, Configuration: Fact{State: "disabled", Remediation: "Resume setup to configure and enable this provider."}, Authentication: Fact{State: "unknown"}, Session: Fact{State: "unverified"}, Model: Fact{State: "unverified"}})
 	}
 	return r
 }
@@ -235,6 +251,9 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 	var args []string
 	var err error
 	definition := c.ACPDefinition(name)
+	if definition != nil {
+		v.DisplayName = definition.DisplayName
+	}
 	builtInCodex := name == domain.ProviderCodex && definition == nil
 	if builtInCodex {
 		executable, args, err = codex.DiagnosticCommand(executable)
@@ -265,6 +284,9 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		return v
 	}
 	login := definition.LoginProvider()
+	if login == "" {
+		v.Authentication.Detail = "No login is configured for this agent, so none was checked."
+	}
 	if login == domain.ProviderCodex {
 		// The ACP bridge shares the Codex CLI's login. CODEX_PATH selects the CLI
 		// it runs; without either CLI the login state stays unknown.

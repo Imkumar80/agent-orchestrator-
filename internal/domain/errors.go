@@ -16,7 +16,7 @@ var (
 	ErrInvalidTransition   = errors.New("invalid session state transition")
 	ErrSessionNotFound     = errors.New("session not found")
 	ErrMemoryNotFound      = errors.New("memory not found")
-	ErrUnsupportedProvider = errors.New("unsupported provider")
+	ErrUnsupportedProvider = errors.New("invalid provider name")
 )
 
 // ErrorInfo is safe, provider-neutral failure information stored with a session.
