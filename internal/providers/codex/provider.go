@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
@@ -86,6 +87,7 @@ type processRun struct {
 	rootExit           processExitResult
 	hasRootExit        bool
 	resultErr          error
+	failureReason      string
 	publishErr         error
 	readerErr          error
 	truncating         bool
@@ -113,6 +115,15 @@ func (e *ProcessError) Error() string {
 }
 
 func (e *ProcessError) Unwrap() []error { return []error{ErrProcessFailed, e.Cause} }
+
+type executionFailure struct {
+	error
+	reason string
+}
+
+func (e executionFailure) ProviderFailureReason() string { return e.reason }
+
+func (e executionFailure) Unwrap() error { return e.error }
 
 // NewProvider validates configuration and resolves the executable without
 // starting Codex or making any network/API calls.
@@ -455,6 +466,7 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 		var value any
 		if stream == "stdout" {
 			p.observeProtocolStart(run, line)
+			observeFailureReason(run, line)
 			observeUsage(run, line)
 		}
 		if stream == "stdout" && json.Valid(line) {
@@ -614,6 +626,12 @@ func (p *Provider) finish(run *processRun) {
 		if !rootResult.Succeeded && rootResult.HasExitCode && rootResult.ExitCode != 0 {
 			outcomeErr = errors.Join(&ProcessError{ExitCode: rootResult.ExitCode, Cause: rootResult.Err}, executionErr)
 		}
+		run.mu.Lock()
+		failureReason := run.failureReason
+		run.mu.Unlock()
+		if failureReason != "" {
+			outcomeErr = executionFailure{error: outcomeErr, reason: failureReason}
+		}
 		payload, _ = json.Marshal(map[string]string{"status": "failed", "error": outcomeErr.Error()})
 	}
 	payload = addCleanupDetails(payload, cleanup)
@@ -635,6 +653,46 @@ func (p *Provider) finish(run *processRun) {
 		run.stopParentContext()
 	}
 	run.cancelContext()
+}
+
+// observeFailureReason keeps the latest reason, because earlier errors may be
+// temporary and the last one ended the run.
+func observeFailureReason(run *processRun, line []byte) {
+	var event struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(line, &event) != nil {
+		return
+	}
+	reason := ""
+	switch event.Type {
+	case "error":
+		reason = event.Message
+	case "turn.failed":
+		reason = event.Error.Message
+	}
+	if !utf8.ValidString(reason) {
+		reason = strings.ToValidUTF8(reason, "�")
+	}
+	reason = truncateUTF8(strings.TrimSpace(reason), 500)
+	if reason == "" {
+		return
+	}
+	run.mu.Lock()
+	run.failureReason = reason
+	run.mu.Unlock()
+}
+
+func truncateUTF8(value string, max int) string {
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
 }
 
 func addCleanupDetails(payload []byte, cleanup processCleanupResult) []byte {

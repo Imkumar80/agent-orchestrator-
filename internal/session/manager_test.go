@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -607,6 +608,13 @@ type notifyingSessionRepository struct {
 	updates chan domain.Session
 }
 
+type providerFailureReasonError struct {
+	error
+	reason string
+}
+
+func (e providerFailureReasonError) ProviderFailureReason() string { return e.reason }
+
 func (r *notifyingSessionRepository) Update(ctx context.Context, value domain.Session) error {
 	if err := r.memorySessionRepository.Update(ctx, value); err != nil {
 		return err
@@ -617,14 +625,16 @@ func (r *notifyingSessionRepository) Update(ctx context.Context, value domain.Se
 
 func TestOptionalExecutionWaiterPersistsTerminalState(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		result    error
-		want      domain.SessionStatus
-		wantError string
+		name        string
+		result      error
+		want        domain.SessionStatus
+		wantError   string
+		wantMessage string
 	}{
 		{name: "normal completion", want: domain.SessionCompleted},
 		{name: "unattributed cancellation", result: context.Canceled, want: domain.SessionFailed, wantError: "provider_execution_failed"},
-		{name: "process failure", result: errors.New("exit code 9"), want: domain.SessionFailed, wantError: "provider_execution_failed"},
+		{name: "process failure", result: errors.New("exit code 9"), want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: "provider execution exited with an error; inspect the session events for details"},
+		{name: "provider failure reason", result: providerFailureReasonError{error: errors.New("exit code 9"), reason: "The model is not supported"}, want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: "provider execution exited with an error; inspect the session events for details: The model is not supported"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repository := &notifyingSessionRepository{memorySessionRepository: newMemorySessionRepository(), updates: make(chan domain.Session, 4)}
@@ -655,6 +665,12 @@ func TestOptionalExecutionWaiterPersistsTerminalState(t *testing.T) {
 						}
 						if test.wantError != "" && (updated.Error == nil || updated.Error.Code != test.wantError) {
 							t.Fatalf("failure info=%#v", updated.Error)
+						}
+						if test.name == "provider failure reason" && !strings.HasSuffix(updated.Error.Message, ": The model is not supported") {
+							t.Fatalf("failure message=%q", updated.Error.Message)
+						}
+						if test.wantMessage != "" && updated.Error.Message != test.wantMessage {
+							t.Fatalf("failure message=%q want=%q", updated.Error.Message, test.wantMessage)
 						}
 						return
 					}

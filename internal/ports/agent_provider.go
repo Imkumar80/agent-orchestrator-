@@ -65,6 +65,13 @@ type AgentExecutionWaiter interface {
 	Wait(ctx context.Context, session SessionRef) error
 }
 
+// ProviderFailureReason is an optional error capability for an execution
+// failure with a concise provider supplied reason.
+type ProviderFailureReason interface {
+	error
+	ProviderFailureReason() string
+}
+
 // AgentUsageReporter is an optional capability for providers that report token
 // usage. It is read after Wait returns; false means no usage was reported.
 type AgentUsageReporter interface {

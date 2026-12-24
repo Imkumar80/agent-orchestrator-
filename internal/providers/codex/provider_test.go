@@ -123,6 +123,45 @@ func TestCodexFakeCLI(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestObserveFailureReasonDeduplicatesAndBoundsReason(t *testing.T) {
+	run := &processRun{}
+	observeFailureReason(run, []byte(`{"type":"error","message":"The model is not supported"}`))
+	observeFailureReason(run, []byte(`{"type":"turn.failed","error":{"message":"The model is not supported"}}`))
+	run.mu.Lock()
+	got := run.failureReason
+	run.mu.Unlock()
+	if got != "The model is not supported" {
+		t.Fatalf("reason=%q", got)
+	}
+
+	run = &processRun{}
+	observeFailureReason(run, []byte(`{"type":"turn.failed","error":{"message":""}}`))
+	// The limit is in Unicode characters and the stored string remains valid UTF-8.
+	reason := strings.Repeat("界", 501)
+	line, _ := json.Marshal(map[string]any{"type": "error", "message": reason})
+	observeFailureReason(run, line)
+	run.mu.Lock()
+	got = run.failureReason
+	run.mu.Unlock()
+	if len([]rune(got)) != 500 || !json.Valid([]byte(fmt.Sprintf("%q", got))) {
+		t.Fatalf("reason was not valid UTF-8 bounded to 500 characters: chars=%d", len([]rune(got)))
+	}
+}
+
+func TestFailureReasonKeepsLastErrorAndIdentity(t *testing.T) {
+	run := &processRun{}
+	observeFailureReason(run, []byte(`{"type":"error","message":"Reconnecting... 1/5"}`))
+	observeFailureReason(run, []byte(`{"type":"turn.failed","error":{"message":"The model is not supported"}}`))
+	if run.failureReason != "The model is not supported" {
+		t.Errorf("reason = %q", run.failureReason)
+	}
+	err := error(executionFailure{error: &ProcessError{ExitCode: 1, Cause: errors.New("exit")}, reason: "reason"})
+	var exit *ProcessError
+	if !errors.Is(err, ErrProcessFailed) || !errors.As(err, &exit) {
+		t.Error("a failure with a reason is no longer recognised as a Codex process failure")
+	}
+}
+
 func TestCodexFakeChildProcess(t *testing.T) {
 	if os.Getenv("CODEX_FAKE_CHILD_PROCESS") != "1" {
 		return

@@ -125,7 +125,7 @@ func TestSessionProviderDoctorCommands(t *testing.T) {
 		case "/api/v1/providers":
 			_, _ = io.WriteString(w, `{"providers":[{"name":"codex","available":true},{"name":"hermes","available":false}]}`)
 		case "/api/v1/sessions/s1":
-			_, _ = io.WriteString(w, `{"session":{"id":"s1","task_id":"t1","provider":"codex","status":"completed","created_at":"`+now+`","updated_at":"`+now+`"}}`)
+			_, _ = io.WriteString(w, `{"session":{"id":"s1","task_id":"t1","provider":"codex","status":"failed","error":{"code":"provider_execution_failed","message":"provider execution failed: The model is not supported"},"created_at":"`+now+`","updated_at":"`+now+`"}}`)
 		case "/api/v1/sessions/s1/cancel":
 			_, _ = io.WriteString(w, `{"already_terminal":true,"session":{"id":"s1","status":"completed"}}`)
 		case "/api/v1/sessions/missing":
@@ -147,6 +147,9 @@ func TestSessionProviderDoctorCommands(t *testing.T) {
 		}}
 		if err := r.Run(context.Background(), args); err != nil {
 			t.Errorf("%v: %v", args, err)
+		}
+		if len(args) == 3 && args[0] == "session" && args[1] == "get" && !strings.Contains(out.String(), "Error        provider execution failed: The model is not supported") {
+			t.Errorf("session get output=%q", out.String())
 		}
 	}
 	var out strings.Builder

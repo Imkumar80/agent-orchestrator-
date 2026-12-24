@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -542,13 +543,30 @@ func (m *Manager) persistObservedOutcome(ctx context.Context, id domain.SessionI
 		failure = &domain.ErrorInfo{Code: "provider_execution_timeout", Message: "provider execution exceeded its time limit"}
 	} else if err != nil {
 		next = domain.SessionFailed
-		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: "provider execution exited with an error; inspect the session events for details"}
+		message := "provider execution exited with an error; inspect the session events for details"
+		var reason ports.ProviderFailureReason
+		if errors.As(err, &reason) {
+			if value := boundedFailureReason(reason.ProviderFailureReason()); value != "" {
+				message += ": " + value
+			}
+		}
+		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: message}
 	}
 	_, err = m.lifecycle.transitionLocked(ctx, current, next, failure, func(updated *domain.Session) { updated.Usage = usage })
 	if err == nil {
 		m.clearShutdownStart(id)
 	}
 	return err
+}
+
+func boundedFailureReason(reason string) string {
+	reason = strings.ToValidUTF8(reason, "�")
+	reason = strings.TrimSpace(reason)
+	runes := []rune(reason)
+	if len(runes) > 500 {
+		reason = string(runes[:500])
+	}
+	return reason
 }
 
 func (m *Manager) clearShutdownStart(id domain.SessionID) {

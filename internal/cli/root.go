@@ -285,6 +285,9 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 			return writeJSON(r.Out, s)
 		}
 		fmt.Fprintf(r.Out, "Session: %s\n\nProvider     %s\nStatus       %s\nCreated      %s\nUpdated      %s\n", s.ID, s.Provider, s.Status, s.CreatedAt.Format(time.RFC3339), s.UpdatedAt.Format(time.RFC3339))
+		if s.Error != nil {
+			fmt.Fprintf(r.Out, "Error        %s\n", s.Error.Message)
+		}
 		if s.Usage != nil {
 			fmt.Fprintf(r.Out, "Tokens       %s\n", usageText(*s.Usage))
 		}
