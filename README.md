@@ -317,6 +317,9 @@ Each finished run adds one line to `agent-orchestrator/runs.jsonl` under your us
 directory: the task text, whether `--context` was on, its estimated size, the tokens used
 and the result. It stays on your computer, so you can compare runs with and without it.
 
+**The test command is not sandboxed.** It runs the agent's code with your own
+permissions, so use `run` only where you would run that code yourself.
+
 It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
 error unless the tests pass. Your checkout is not changed and nothing is committed
 or merged. The agent starts from the last commit, so commit your work first. A
@@ -367,6 +370,11 @@ go run ./cmd/server
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Server listen address. |
+| `ORCHESTRATOR_API_TOKEN` | Empty | Token of at least 32 characters. When set, every request except `/health` must carry it; the CLI reads the same variable. Required to listen on a non-loopback address. |
+| `ORCHESTRATOR_WORKSPACE` | Empty | Tasks may only use directories inside this one, or `run` worktrees. When empty, tasks may use any directory and the server logs a warning. |
+| `ORCHESTRATOR_MAX_ACTIVE_TASKS` | `32` | How many agents may run at once. Further tasks get `429`. |
+| `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message or output line, 64 KiB to 64 MiB. A longer one fails the task. |
+| `ORCHESTRATOR_AGENT_ENV` | Empty | Comma-separated names of secret-looking variables that agents may see. |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
 | `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json`). |
 | `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
@@ -375,6 +383,14 @@ go run ./cmd/server
 | `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server URL used by the CLI. |
 | `ORCHESTRATOR_MEMORY_ENABLED` | `true` | Whether retrieved memories are added to new task context. |
 | `ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES` | `4000` | Maximum retrieved context size passed to a provider. |
+
+## Security defaults
+
+- The server listens on loopback only and refuses other addresses without an API token.
+- Requests whose `Host` is not this server, or that come from another web site, are refused. This stops web pages from using the API through your browser. Other programs running on your computer can still use it unless you set a token.
+- The token is sent in plain HTTP. For access from another computer, prefer an SSH tunnel to the loopback address.
+- `ORCHESTRATOR_WORKSPACE` limits where a task starts. It is not a sandbox: what an agent can read and change afterwards depends on the agent. Codex applies its own sandbox; ACP agents may have none.
+- Agents do not get `ORCHESTRATOR_*` variables or variables whose names look like secrets, except those of their own login. They can still read files that your user can read.
 
 ## What you can do
 
@@ -393,11 +409,11 @@ The local API currently provides:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Process liveness check. It does not check database or provider readiness. |
-| `POST` | `/api/v1/tasks` | Create and start a task. |
-| `GET` | `/api/v1/sessions` | List sessions. |
+| `POST` | `/api/v1/tasks` | Create and start a task. Repeating a request with the same task `id` returns the existing session; a different request with that `id` gets `409`. |
+| `GET` | `/api/v1/sessions` | List sessions, optionally only those of one `task_id`. |
 | `GET` | `/api/v1/sessions/{session_id}` | Read a session snapshot. |
-| `POST` | `/api/v1/sessions/{session_id}/cancel` | `accepted` means the orchestrator durably recorded cancellation intent. `provider_acknowledged` is nullable; `provider_acknowledgment_status` distinguishes acknowledged, timed out, and unknown. Provider rejection is an API error. Use `session.status` to determine whether execution terminated; asynchronous providers may remain `cancelling`. |
-| `GET` | `/api/v1/sessions/{session_id}/events` | Subscribe to live session events using SSE. |
+| `POST` | `/api/v1/sessions/{session_id}/cancel` | `accepted` means the orchestrator durably recorded cancellation intent. `provider_acknowledged` is nullable; `provider_acknowledgment_status` distinguishes `acknowledged`, `requested` (still stopping), `terminated` (the agent ignored the request and was killed), `finished_first`, `not_confirmed`, `timed_out` and `unknown`. Provider rejection is an API error. Use `session.status` to determine whether execution terminated; asynchronous providers may remain `cancelling`. |
+| `GET` | `/api/v1/sessions/{session_id}/events` | Subscribe to live session events using SSE. For a session that has already ended, the stream sends `session.ended` with the stored outcome and closes. |
 | `GET` | `/api/v1/providers` | List recognized providers and availability. |
 | `GET`, `POST` | `/api/v1/memories` | Search and create memories. |
 | `GET`, `DELETE` | `/api/v1/memories/{memory_id}` | Read or permanently delete a memory. |
@@ -493,7 +509,7 @@ Events are live-only and held in memory. They are not replayed after reconnect o
 ## Current limitations
 
 - Codex is built in; the generic ACP adapter is implemented, but each real agent/version still needs separate runtime verification. Catalogued provider names alone do not imply compatibility or readiness.
-- The API has no authentication or authorization. It binds to loopback by default; do not expose it to an untrusted network.
+- The optional API token is all-or-nothing: there are no users, roles or TLS. Do not expose the API to an untrusted network.
 - `/health` checks process liveness only, not readiness.
 - Session state is persisted in SQLite, but event history is not.
 - Memory search is lexical rather than semantic/vector search.

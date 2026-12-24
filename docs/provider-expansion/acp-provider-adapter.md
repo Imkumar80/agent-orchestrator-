@@ -67,7 +67,11 @@ canonical streams. Events are in-memory and have no replay guarantee.
 
 Buffers default to 64 entries (configurable 1–4096). Event publication defaults
 to a one-second deadline. Individual event payloads are bounded to 1 MiB, below
-the CLI SSE limit; the foundation retains its separate 4 MiB framing limit.
+the CLI SSE limit; a larger update is replaced by a `truncated` marker with its
+size and beginning. Messages may have up to 8 MiB by default. A full buffer slows
+the agent down through its own pipe instead of failing it; only a consumer that
+makes no progress at all ends the execution. Lines on stdout that are not JSON
+are published as `non_protocol_output`; malformed JSON still fails the execution.
 Credential-shaped keys and `_meta` are removed recursively from update data.
 This does not guarantee that arbitrary model-generated text contains no secrets.
 Prompts, environment values and raw protocol errors are not logged by the adapter.
