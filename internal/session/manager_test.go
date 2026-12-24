@@ -1352,3 +1352,32 @@ func TestContinuationResolvesEndedConversation(t *testing.T) {
 		t.Errorf("unsupported provider error = %v", err)
 	}
 }
+
+type liveUsageProvider struct{ *mockAgentProvider }
+
+func (liveUsageProvider) Usage(ports.SessionRef) (domain.TokenUsage, bool) {
+	return domain.TokenUsage{InputTokens: 7}, true
+}
+
+func TestGetReportsUsageOfRunningSessionWithoutSavingIt(t *testing.T) {
+	repository := newMemorySessionRepository()
+	registry := providers.NewRegistry()
+	if err := registry.Register(liveUsageProvider{&mockAgentProvider{name: domain.ProviderCodex}}); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(repository, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := manager.CreateAndStart(context.Background(), testTask(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := manager.Get(context.Background(), started.ID)
+	if err != nil || got.Usage == nil || got.Usage.InputTokens != 7 {
+		t.Fatalf("Get() = %+v, %v", got, err)
+	}
+	if stored, err := repository.Get(context.Background(), started.ID); err != nil || stored.Usage != nil {
+		t.Fatalf("stored usage = %+v, %v", stored.Usage, err)
+	}
+}

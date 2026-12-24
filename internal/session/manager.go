@@ -609,7 +609,19 @@ func (m *Manager) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 			m.logger.Error("could not reconcile retained provider outcome", "session_id", id, "error", err)
 		}
 	}
-	return m.get(ctx, id)
+	current, err := m.get(ctx, id)
+	if err != nil || current.Status.Terminal() || m.registry == nil {
+		return current, err
+	}
+	// Usage so far, for callers that watch a running session. It is not saved.
+	if provider, err := m.registry.Get(current.Provider); err == nil {
+		if reporter, ok := provider.(ports.AgentUsageReporter); ok {
+			if usage, found := reporter.Usage(providerSessionRef(current)); found {
+				current.Usage = &usage
+			}
+		}
+	}
+	return current, nil
 }
 
 // List returns persisted session snapshots when the configured repository

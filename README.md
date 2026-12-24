@@ -306,7 +306,7 @@ three attempts. Optional flags, placed before `--`:
 | `--attempts N` | Maximum attempts (default 3; 1 turns retries off). |
 | `--model NAME` | Model for the task. |
 | `--strong-model NAME` | Model for the last attempt. |
-| `--budget TOKENS` | Start no new attempt once this many tokens are used. An attempt already running is not stopped, so the total can go over. |
+| `--budget TOKENS` | Stop the agent once this many tokens are used, cached input included. Usage is known only after each model call, so the total can go over by a call or two. The unfinished work is kept but not tested. Agents that report tokens only at the end, currently all ACP agents, are checked between attempts instead, with a warning. |
 
 It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
 error unless the tests pass. Your checkout is not changed and nothing is committed

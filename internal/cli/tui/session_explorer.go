@@ -548,7 +548,7 @@ func (m Model) renderSessionDetail(width int) string {
 		fmt.Sprintf("Updated                    %s", s.UpdatedAt.Local().Format(time.RFC3339)),
 	)
 	if s.Usage != nil {
-		rows = append(rows, fmt.Sprintf("Tokens                     %d (input %d, of which cached %d; output %d)", s.Usage.Total(), s.Usage.InputTokens, s.Usage.CachedInputTokens, s.Usage.OutputTokens))
+		rows = append(rows, fmt.Sprintf("Tokens                     %d (new input %d, cached input %d, output %d)", s.Usage.Total(), s.Usage.InputTokens-s.Usage.CachedInputTokens, s.Usage.CachedInputTokens, s.Usage.OutputTokens))
 	}
 	if s.NativeProviderSessionID != "" {
 		rows = append(rows, fmt.Sprintf("Native provider session ID %s", s.NativeProviderSessionID))

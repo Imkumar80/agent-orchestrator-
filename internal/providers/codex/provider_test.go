@@ -1802,3 +1802,56 @@ func TestContinuationResumesThreadAndReportsOnlyNewTokens(t *testing.T) {
 		t.Fatalf("Usage() = %+v, %v", usage, found)
 	}
 }
+
+func TestUsageFollowsSessionFileWhileRunning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CODEX_FAKE_MODE", "wait")
+	dir := filepath.Join(home, "sessions", "2026", "01", "02")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-01-02T03-04-05-native-thread-test.jsonl")
+	write := func(text string) {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if _, err := file.WriteString(text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(input, output int) string {
+		return fmt.Sprintf(`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"output_tokens":%d}}}}`+"\n", input, output)
+	}
+	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
+	task := taskFor(t, "live-usage")
+	ref, err := provider.Start(context.Background(), ports.StartRequest{SessionID: "live", Task: task, Continue: &ports.Continuation{NativeProviderSessionID: "native-thread-test", PriorUsage: domain.TokenUsage{InputTokens: 100, OutputTokens: 10}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close(context.Background(), ref)
+	expect := func(step string, want int64) {
+		t.Helper()
+		got, found := provider.Usage(ref)
+		if found != (want > 0) || got.Total() != want {
+			t.Fatalf("%s: usage = %+v, %v; want %d", step, got, found, want)
+		}
+	}
+	expect("no file", 0)
+	write(count(100, 10))
+	expect("earlier session only", 0)
+	write("not json\n" + `{"payload":{"type":"token_count","info":null}}` + "\n" + count(150, 20))
+	expect("first call", 60)
+	next := count(300, 30)
+	write(next[:40])
+	expect("half-written line", 60)
+	write(next[40:])
+	expect("second call", 220)
+	if err := provider.Interrupt(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	expect("after interruption", 220)
+}

@@ -95,6 +95,7 @@ type processRun struct {
 	threadID           string
 	usage              *domain.TokenUsage
 	priorUsage         domain.TokenUsage
+	live               liveUsage
 	initialEventStatus string
 	lastEvent          time.Time
 	events             []domain.AgentEvent
@@ -539,18 +540,26 @@ func observeUsage(run *processRun, line []byte) {
 	run.mu.Unlock()
 }
 
-// Usage returns the tokens Codex reported for the session's turn.
+// Usage returns the tokens Codex reported for the session's turn. Until the turn
+// ends, or if it was stopped, it returns the calls recorded so far.
 func (p *Provider) Usage(ref ports.SessionRef) (domain.TokenUsage, bool) {
 	run, err := p.getRun(ref)
 	if err != nil {
 		return domain.TokenUsage{}, false
 	}
 	run.mu.Lock()
-	defer run.mu.Unlock()
-	if run.usage == nil {
+	usage, threadID := run.usage, run.threadID
+	run.mu.Unlock()
+	if usage != nil {
+		return *usage, true
+	}
+	total := run.live.read(threadID)
+	if total == nil {
 		return domain.TokenUsage{}, false
 	}
-	return *run.usage, true
+	current := total.Sub(run.priorUsage)
+	// A continued thread's file starts with its earlier calls only.
+	return current, current.Total() > 0
 }
 
 func (p *Provider) finish(run *processRun) {

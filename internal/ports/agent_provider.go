@@ -73,7 +73,8 @@ type ProviderFailureReason interface {
 }
 
 // AgentUsageReporter is an optional capability for providers that report token
-// usage. It is read after Wait returns; false means no usage was reported.
+// usage. It is read after Wait returns, and may be read earlier for the usage so
+// far; false means no usage is known.
 type AgentUsageReporter interface {
 	Usage(session SessionRef) (domain.TokenUsage, bool)
 }

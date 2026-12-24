@@ -44,7 +44,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	model := fs.String("model", "", "model for the task (default: the provider's setting)")
 	strongModel := fs.String("strong-model", "", "model for the last attempt")
 	attempts := fs.Int("attempts", 3, "maximum attempts")
-	budget := fs.Int64("budget", 0, "start no new attempt once this many tokens are used (0: no limit)")
+	budget := fs.Int64("budget", 0, "stop the agent once this many tokens are used (0: no limit)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -125,7 +125,11 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			label += " (" + task.Model + ")"
 		}
 		fmt.Fprintf(r.Out, "\nAttempt %d of %d: %s, session %s\n", attempt, *attempts, label, response.Session.ID)
-		session, err := waitForSession(ctx, c, response.Session.ID)
+		limit := int64(0)
+		if *budget > 0 {
+			limit = *budget - used.Total()
+		}
+		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, limit)
 		if err != nil {
 			return fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
 		}
@@ -135,6 +139,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		} else {
 			usageKnown = false
 		}
+		if limit > 0 && !live {
+			fmt.Fprintf(r.Err, "warning: %s did not report tokens while running, so the budget was not enforced during this attempt\n", name)
+		}
 
 		// Stage the change before testing, so files the tests create are not in it.
 		if _, err := git(ctx, worktree, "add", "-A"); err != nil {
@@ -143,6 +150,10 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		changed, err := git(ctx, worktree, "diff", "--cached", "--name-only", base)
 		if err != nil {
 			return err
+		}
+		if stopped && session.Status == domain.SessionInterrupted {
+			failure = fmt.Errorf("stopped at the token budget (%d of %d used); the work may be unfinished and was not tested", used.Total(), *budget)
+			break
 		}
 		if session.Status != domain.SessionCompleted {
 			failure = fmt.Errorf("agent session ended as %s; tests were not run", session.Status)
@@ -251,21 +262,32 @@ func clip(text string, limit int) string {
 }
 
 func usageText(u domain.TokenUsage) string {
-	return fmt.Sprintf("%d (input %d, of which cached %d; output %d)", u.Total(), u.InputTokens, u.CachedInputTokens, u.OutputTokens)
+	return fmt.Sprintf("%d (new input %d, cached input %d, output %d)", u.Total(), u.InputTokens-u.CachedInputTokens, u.CachedInputTokens, u.OutputTokens)
 }
 
 // waitForSession polls until the session ends. Cancelling the command also
-// cancels the session, so an agent is not left spending tokens unattended.
-func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID) (domain.Session, error) {
+// cancels the session, so an agent is not left spending tokens unattended. A
+// positive limit cancels the session once its reported tokens reach it. The
+// results say whether that happened and whether usage was seen while running.
+func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID, limit int64) (session domain.Session, stopped, live bool, err error) {
 	ticker := time.NewTicker(runPollInterval)
 	defer ticker.Stop()
 	for {
-		session, err := c.GetSession(ctx, id)
+		session, err = c.GetSession(ctx, id)
 		if err == nil && session.Status.Terminal() {
-			return session, nil
+			return session, stopped, live, nil
 		}
 		if err != nil && ctx.Err() == nil {
-			return session, err
+			return session, stopped, live, err
+		}
+		if err == nil && session.Usage != nil {
+			live = true
+			if limit > 0 && !stopped && session.Usage.Total() >= limit {
+				if _, err := c.CancelSession(ctx, id); err != nil && ctx.Err() == nil {
+					return session, stopped, live, fmt.Errorf("could not stop session %s at the token budget, it may still be running: %w", id, err)
+				}
+				stopped = true
+			}
 		}
 		select {
 		case <-ticker.C:
@@ -273,9 +295,9 @@ func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID) 
 			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			if _, err := c.CancelSession(cancelCtx, id); err != nil {
-				return session, fmt.Errorf("could not cancel session %s, it may still be running: %w", id, err)
+				return session, stopped, live, fmt.Errorf("could not cancel session %s, it may still be running: %w", id, err)
 			}
-			return session, ctx.Err()
+			return session, stopped, live, ctx.Err()
 		}
 	}
 }

@@ -87,7 +87,7 @@ func TestRunTestsAgentChangesInSeparateWorktree(t *testing.T) {
 			if passed := strings.Contains(out.String(), "Result    PASSED"); passed != (test.wantErr == "") {
 				t.Fatalf("output = %s", out.String())
 			}
-			if !strings.Contains(out.String(), "Tokens    120 (input 100") {
+			if !strings.Contains(out.String(), "Tokens    120 (new input 100") {
 				t.Fatalf("tokens missing: %s", out.String())
 			}
 			if strings.Contains(out.String(), "artifact.txt") {
@@ -290,4 +290,49 @@ func runTestRepository(t *testing.T) string {
 		}
 	}
 	return repo
+}
+
+func TestRunStopsAgentAtBudget(t *testing.T) {
+	previous := runPollInterval
+	runPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { runPollInterval = previous })
+	repo := runTestRepository(t)
+	polls, cancels := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case r.URL.Path == "/api/v1/providers":
+			fmt.Fprint(w, `{"providers":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/cancel"):
+			cancels++
+			fmt.Fprint(w, `{"accepted":true}`)
+		case r.Method == http.MethodPost:
+			var body struct{ Task domain.Task }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := os.WriteFile(filepath.Join(body.Task.WorkingDirectory, "code.txt"), []byte("fixed"), 0o600); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			writeRunSession(w, domain.SessionRunning)
+		default:
+			polls++
+			status := domain.SessionRunning
+			if cancels > 0 {
+				status = domain.SessionInterrupted
+			}
+			// 40 tokens per poll: 40, 80, 120, ...
+			now := time.Now().UTC()
+			_ = json.NewEncoder(w).Encode(map[string]any{"session": domain.Session{ID: "s1", TaskID: "t1", Provider: domain.ProviderCodex, Status: status, CreatedAt: now, UpdatedAt: now, Usage: &domain.TokenUsage{InputTokens: int64(40 * min(polls, 3))}}})
+		}
+	}))
+	defer server.Close()
+	var out strings.Builder
+	err := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), []string{"--server", server.URL, "run", "--description", "x", "--repo", repo, "--budget", "100", "--", os.Args[0], "-test.run=^TestRunGateHelper$"})
+	if err == nil || !strings.Contains(err.Error(), "stopped at the token budget (120 of 100 used)") {
+		t.Fatalf("error = %v", err)
+	}
+	if cancels != 1 || strings.Contains(out.String(), "Testing:") || !strings.Contains(out.String(), "+fixed") || !strings.Contains(out.String(), "NOT PASSED") {
+		t.Fatalf("cancels = %d, output = %s", cancels, out.String())
+	}
 }
