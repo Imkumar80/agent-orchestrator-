@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +123,10 @@ func TestACPAgent(t *testing.T) {
 				}
 				_ = json.Unmarshal(message.Params, &params)
 				native = params.Session
+				history, _ := strconv.Atoi(os.Getenv("ORCH_ACP_HISTORY"))
+				for i := range history {
+					update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": fmt.Sprintf("n-%d", i)}})
+				}
 				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": "loaded history"}})
 				reply(message.ID, map[string]any{})
 			} else if strings.HasPrefix(mode, "models") {
@@ -169,6 +174,25 @@ func TestACPAgent(t *testing.T) {
 				rpcError(pending, -32001, "controlled remote error")
 				pending = nil
 				continue
+			}
+			if fields := strings.Fields(mode); len(fields) == 2 && fields[0] == "flood" {
+				n, _ := strconv.Atoi(fields[1])
+				for i := range n {
+					update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": fmt.Sprintf("n-%d", i)}})
+				}
+				reply(pending, map[string]any{"stopReason": "end_turn"})
+				pending = nil
+				continue
+			}
+			switch mode {
+			case "stray-line":
+				fmt.Fprintln(os.Stdout, "npm notice a new version is available")
+			case "malformed-line":
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0",`)
+				continue
+			case "large-update":
+				size, _ := strconv.Atoi(os.Getenv("ORCH_ACP_SIZE"))
+				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": strings.Repeat("a", size)}})
 			}
 			if mode == "wrong-native" {
 				native = "foreign-session"

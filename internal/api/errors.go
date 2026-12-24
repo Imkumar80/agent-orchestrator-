@@ -10,6 +10,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 	"github.com/Imkumar80/agent-orchestrator-/internal/session"
+	"github.com/Imkumar80/agent-orchestrator-/internal/workspace"
 )
 
 var (
@@ -46,6 +47,14 @@ func mapError(err error) (int, string, string) {
 		return http.StatusRequestEntityTooLarge, "request_too_large", "The request body exceeds the allowed size."
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, domain.ErrInvalidTask), errors.Is(err, domain.ErrInvalidMemory):
 		return http.StatusBadRequest, "invalid_request", "The request is invalid."
+	case errors.Is(err, workspace.ErrOutside):
+		return http.StatusForbidden, "workspace_forbidden", "The working directory is outside the configured workspace."
+	case errors.Is(err, workspace.ErrInaccessible):
+		return http.StatusBadRequest, "workspace_inaccessible", "The working directory does not exist or cannot be read."
+	case errors.Is(err, domain.ErrTaskConflict):
+		return http.StatusConflict, "task_id_conflict", "The task ID was already used for a different request."
+	case errors.Is(err, domain.ErrTooManyTasks):
+		return http.StatusTooManyRequests, "too_many_tasks", "The server is already running its maximum number of tasks."
 	case errors.Is(err, domain.ErrUnsupportedProvider):
 		return http.StatusUnprocessableEntity, "unsupported_provider", "The requested provider is not supported."
 	case errors.Is(err, domain.ErrSessionNotFound):

@@ -9,11 +9,13 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 )
 
 // processHandle is only a test seam over the shared supervisor, never an OS
@@ -34,13 +36,16 @@ type Provider struct {
 	mu     sync.Mutex
 	runs   map[domain.SessionID]*execution
 	loads  map[protocol.SessionID]domain.SessionID
-	start  func(process.Spec) (processHandle, error)
+	// released holds ended executions in the order they may be forgotten.
+	released []domain.SessionID
+	start    func(process.Spec) (processHandle, error)
 }
 
 var _ ports.AgentProvider = (*Provider)(nil)
 var _ ports.AgentExecutionWaiter = (*Provider)(nil)
 var _ ports.AgentInterruptRequester = (*Provider)(nil)
 var _ ports.AgentUsageReporter = (*Provider)(nil)
+var _ ports.AgentExecutionReleaser = (*Provider)(nil)
 
 func NewProvider(c Config) (*Provider, error) {
 	c, err := validateConfig(c)
@@ -49,7 +54,11 @@ func NewProvider(c Config) (*Provider, error) {
 	}
 	p := &Provider{config: c, runs: make(map[domain.SessionID]*execution), loads: make(map[protocol.SessionID]domain.SessionID)}
 	p.start = func(s process.Spec) (processHandle, error) {
-		return (process.Supervisor{CleanupTimeout: c.ShutdownTimeout}).Start(s)
+		started, err := (process.Supervisor{CleanupTimeout: c.ShutdownTimeout}).Start(s)
+		if err != nil {
+			return nil, err // Not started, which would be a non-nil interface.
+		}
+		return started, nil
 	}
 	return p, nil
 }
@@ -183,10 +192,11 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 			if errors.Is(err, protocol.ErrModelUnavailable) {
 				category = "model_unavailable"
 			}
-			err = &ports.ProviderStartupError{Stage: "acp_start", Category: category, ProcessCreated: created, Cause: failure("startup_failed", errors.Join(err, r.failure(), r.cleanupError()))}
+			err = &ports.ProviderStartupError{Stage: "acp_start", Category: category, ProcessCreated: created, Cause: &reasonedError{failure("startup_failed", errors.Join(err, r.failure(), r.cleanupError())), failureReason(errors.Join(err, r.failure()), "")}}
 		}
 	}()
-	environment := os.Environ()
+	environment, _ := providers.AgentEnvironment(p.Name(), p.config.PassEnvironment)
+	environment = append(environment, providers.SessionMarker+"="+string(request.SessionID))
 	keys := make([]string, 0, len(p.config.Environment))
 	for k := range p.config.Environment {
 		keys = append(keys, k)
@@ -202,11 +212,12 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	if err = startup.Err(); err != nil {
 		return ref, err
 	}
-	r.proc, err = p.start(process.Spec{Context: life, Executable: p.config.Executable, Args: p.config.Args, Directory: directory, Environment: environment, InteractiveStdin: true})
+	started, err := p.start(process.Spec{Context: life, Executable: p.config.Executable, Args: p.config.Args, Directory: directory, Environment: environment, InteractiveStdin: true})
 	if err != nil {
 		return ref, err
 	}
 	r.mu.Lock()
+	r.proc = started
 	r.processCreated = true
 	r.mu.Unlock()
 	go func() {
@@ -239,7 +250,11 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 		}
 	}()
 	connection := &stdio{proc: r.proc}
-	r.transport, err = protocol.NewTransport(connection, protocol.TransportConfig{QueueCapacity: p.config.Buffer})
+	r.transport, err = protocol.NewTransport(connection, protocol.TransportConfig{
+		QueueCapacity: p.config.Buffer, MaxFrameBytes: p.config.MaxMessageBytes,
+		// One event may take EventTimeout to publish; a longer stall is a fault.
+		StallTimeout: p.config.EventTimeout + 10*time.Second,
+	})
 	if err != nil {
 		return ref, err
 	}
@@ -487,6 +502,31 @@ func (p *Provider) Close(ctx context.Context, ref ports.SessionRef) error {
 		return r.retryResourceClose()
 	case <-ctx.Done():
 		return errors.Join(requestErr, ctx.Err())
+	}
+}
+
+// keptOutcomes is how many ended executions stay available to late Wait calls.
+const keptOutcomes = 32
+
+// Release lets an ended execution be forgotten once newer ones have ended. One whose process handle could not be
+// closed is kept, so Close can retry.
+func (p *Provider) Release(ref ports.SessionRef) {
+	r, err := p.get(ref)
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	releasable := r.finished && r.proc == nil
+	r.mu.Unlock()
+	if !releasable {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.released = append(p.released, ref.SessionID)
+	if len(p.released) > keptOutcomes {
+		delete(p.runs, p.released[0])
+		p.released = p.released[1:]
 	}
 }
 

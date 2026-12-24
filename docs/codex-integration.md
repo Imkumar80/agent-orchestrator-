@@ -148,7 +148,7 @@ Run only in the temporary database/workspace:
 - **Invalid working directory**: submit a task using a nonexistent path. The request should fail validation and no Codex process should appear.
 - **Nonzero process exit**: use a temporary executable shim only if you control it and can guarantee it is invoked instead of the real CLI. Fake-process regression tests cover nonzero exit handling; do not corrupt a real installation to trigger failure.
 - **Startup timeout**: test with a controlled fake executable and short `StartupTimeout` in an opt-in Go test, not by delaying or modifying a real Codex installation.
-- **Malformed JSON and large lines**: existing fake-process tests cover malformed/unexpected output handling and the configured 1 MiB scanner limit. Preserve sanitized captures only; never save credentials or unrelated workspace output.
+- **Malformed JSON and large lines**: existing fake-process tests cover malformed/unexpected output handling and the configurable line limit (8 MiB by default). Preserve sanitized captures only; never save credentials or unrelated workspace output.
 - **Unauthenticated state**: do not log out the real user. Mark this scenario untested unless a separately isolated Codex home with no credentials can be configured without exposing or copying the real credential store.
 - **Server shutdown**: use a disposable execution and stop only the test server. Verify the session closes as interrupted and inspect the exact child process tree for cleanup.
 

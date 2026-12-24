@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	appconfig "github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
@@ -33,6 +34,9 @@ type Config struct {
 	IdleTimeout        time.Duration
 	MaxRequestBodySize int64
 	Logger             *slog.Logger
+	// Token, when set, is required as a bearer token on every request except
+	// /health. An address other computers can reach is refused without one.
+	Token string
 }
 
 // TaskCoordinator is the narrow orchestration entry point used by handlers.
@@ -73,12 +77,16 @@ type Dependencies struct {
 		ModelVerified(domain.AgentProvider)
 	}
 	InspectWorkspace func(string) (workspace.Result, error)
+	// ResolveWorkspace returns the directory a task may use for a requested path,
+	// or an error if it is not allowed. Nil accepts every directory.
+	ResolveWorkspace func(string) (string, error)
 }
 
 // Server owns HTTP routing and timeouts but not application dependencies.
 type Server struct {
 	httpServer *http.Server
 	handler    *Handler
+	routes     http.Handler
 }
 
 // NewServer wires handlers to injected application ports. WriteTimeout is
@@ -91,6 +99,9 @@ func NewServer(config Config, dependencies Dependencies) (*Server, error) {
 	}
 	if config.Address == "" {
 		config.Address = defaultAddress
+	}
+	if config.Token == "" && !appconfig.IsLoopback(config.Address) {
+		return nil, fmt.Errorf("%w: address %q is not loopback and needs a token", ErrInvalidConfig, config.Address)
 	}
 	if config.ReadHeaderTimeout < 0 || config.ReadTimeout < 0 || config.IdleTimeout < 0 || config.MaxRequestBodySize < 0 {
 		return nil, fmt.Errorf("%w: HTTP timeouts and request limit must not be negative", ErrInvalidConfig)
@@ -111,11 +122,13 @@ func NewServer(config Config, dependencies Dependencies) (*Server, error) {
 		config.Logger = slog.Default()
 	}
 	handler := newHandler(config.MaxRequestBodySize, dependencies, config.Logger)
+	routes := handler.routes()
 	return &Server{
 		handler: handler,
+		routes:  routes,
 		httpServer: &http.Server{
 			Addr:              config.Address,
-			Handler:           handler.routes(),
+			Handler:           newGuard(routes, config.Address, config.Token),
 			ReadHeaderTimeout: config.ReadHeaderTimeout,
 			ReadTimeout:       config.ReadTimeout,
 			IdleTimeout:       config.IdleTimeout,
@@ -123,12 +136,14 @@ func NewServer(config Config, dependencies Dependencies) (*Server, error) {
 	}, nil
 }
 
-// Handler exposes the configured handler for embedding and httptest use.
+// Handler exposes the routes for embedding and httptest use. It has none of the
+// Host, Origin and token checks that ListenAndServe and Serve apply; a program
+// that serves it to a network must add its own.
 func (s *Server) Handler() http.Handler {
 	if s == nil || s.httpServer == nil {
 		return http.NotFoundHandler()
 	}
-	return s.httpServer.Handler
+	return s.routes
 }
 
 // ListenAndServe starts the configured HTTP listener.

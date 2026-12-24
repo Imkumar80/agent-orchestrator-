@@ -20,6 +20,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 )
 
 const (
@@ -31,7 +32,7 @@ const (
 	EventProcessStopped  domain.AgentEventType = "process.interrupted"
 
 	defaultEventBuffer    = 32
-	maxOutputLine         = 1024 * 1024
+	maxOutputLine         = 8 << 20
 	defaultStartTimeout   = 30 * time.Second
 	processCleanupTimeout = 2 * time.Second
 )
@@ -45,6 +46,7 @@ var (
 )
 
 var _ ports.AgentProvider = (*Provider)(nil)
+var _ ports.AgentExecutionReleaser = (*Provider)(nil)
 
 // Config contains Codex-specific settings, kept outside the domain model.
 // An empty ExecutablePath resolves "codex" through PATH.
@@ -59,6 +61,11 @@ type Config struct {
 	// GoCache is a Go build cache the sandbox may write to. The sandbox cannot
 	// write to the user's own cache, which makes `go test` fail for the agent.
 	GoCache string
+	// MaxOutputLine is the largest line accepted from Codex; zero selects the
+	// default. A longer line ends the run, because it could hold the outcome.
+	MaxOutputLine int
+	// PassEnvironment lists secret-looking server variables Codex may see.
+	PassEnvironment []string
 }
 
 // Provider runs one non-interactive Codex CLI execution per orchestrator session.
@@ -68,6 +75,7 @@ type Provider struct {
 	commandArgs []string
 	mu          sync.RWMutex
 	runs        map[domain.SessionID]*processRun
+	released    []domain.SessionID // Ended runs, in the order they may be forgotten.
 }
 
 type processRun struct {
@@ -91,6 +99,9 @@ type processRun struct {
 	hasRootExit        bool
 	resultErr          error
 	failureReason      string
+	turnStarted        bool
+	turnCompleted      bool
+	turnFailed         bool
 	publishErr         error
 	readerErr          error
 	truncating         bool
@@ -158,6 +169,9 @@ func NewProvider(config Config) (*Provider, error) {
 	}
 	if config.StartupTimeout <= 0 {
 		config.StartupTimeout = defaultStartTimeout
+	}
+	if config.MaxOutputLine <= 0 {
+		config.MaxOutputLine = maxOutputLine
 	}
 	return &Provider{
 		config:      config,
@@ -323,13 +337,14 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 	if p.config.Sandbox != "workspace-write" {
 		goCache = ""
 	}
-	var environment []string // nil inherits the server's environment.
+	environment, _ := providers.AgentEnvironment(ProviderName, p.config.PassEnvironment)
+	environment = append(environment, providers.SessionMarker+"="+string(request.SessionID))
 	if goCache != "" {
 		if err := os.MkdirAll(goCache, 0o700); err != nil {
 			rollback()
 			return ports.SessionRef{}, fmt.Errorf("create agent Go build cache: %w", err)
 		}
-		environment = append(os.Environ(), "GOCACHE="+goCache)
+		environment = append(environment, "GOCACHE="+goCache)
 	}
 	args := append([]string(nil), p.commandArgs...)
 	if request.Continue != nil {
@@ -393,6 +408,13 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 			_ = waitForRun(context.Background(), run)
 		}
 		run.mu.Lock()
+		// A short run can exit before its first lines are read. Now that output
+		// has drained, a reported thread means that it did start.
+		if run.threadID != "" {
+			runRef = run.ref
+			run.mu.Unlock()
+			return runRef, nil
+		}
 		resultErr = run.resultErr
 		var exitCode *int
 		if run.hasRootExit && run.rootExit.HasExitCode {
@@ -482,12 +504,13 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 	var readErr error
 	defer func() { run.readerResults <- readerResult{Stream: stream, Err: readErr} }()
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), maxOutputLine)
+	scanner.Buffer(make([]byte, 4096), p.config.MaxOutputLine+1) // The newline counts.
 	for scanner.Scan() {
 		line := append([]byte(nil), scanner.Bytes()...)
 		var value any
 		if stream == "stdout" {
 			p.observeProtocolStart(run, line)
+			observeTurn(run, line)
 			observeFailureReason(run, line)
 			observeUsage(run, line)
 		}
@@ -501,7 +524,7 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 			p.addRunError(run, fmt.Errorf("encode Codex %s event: %w", stream, err))
 			continue
 		}
-		p.emit(run, EventOutput, payload)
+		p.emit(run, EventOutput, providers.BoundOutput(stream, "", payload))
 	}
 	if err := scanner.Err(); err != nil {
 		run.mu.Lock()
@@ -509,6 +532,11 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 		run.mu.Unlock()
 		if !truncating {
 			readErr = fmt.Errorf("read Codex %s: %w", stream, err)
+			if errors.Is(err, bufio.ErrTooLong) {
+				run.mu.Lock()
+				run.failureReason = fmt.Sprintf("Codex wrote a line longer than the configured %d bytes", p.config.MaxOutputLine)
+				run.mu.Unlock()
+			}
 			p.addRunError(run, readErr)
 			run.requestCancellation()
 		}
@@ -542,6 +570,27 @@ func (p *Provider) observeProtocolStart(run *processRun, line []byte) {
 	run.ref.NativeProviderSessionID = event.ThreadID
 	run.mu.Unlock()
 	run.startOnce.Do(func() { close(run.started) })
+}
+
+// observeTurn follows the turn itself: Codex can exit with status 0 although
+// its turn failed or never finished.
+func observeTurn(run *processRun, line []byte) {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(line, &event) != nil {
+		return
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	switch event.Type {
+	case "turn.started":
+		run.turnStarted, run.turnCompleted, run.turnFailed = true, false, false
+	case "turn.completed":
+		run.turnCompleted, run.turnFailed = true, false
+	case "turn.failed":
+		run.turnFailed = true
+	}
 }
 
 // observeUsage records the totals from turn.completed. One codex exec process
@@ -625,7 +674,10 @@ func (p *Provider) finish(run *processRun) {
 	run.cleanupResult = cleanup
 	run.cleanupErr = cleanup.Err
 	executionErr := run.resultErr
-	run.cancelConfirmed = stopping && cleanup.TerminationRequested && !rootResult.Succeeded && cancellationExitError(rootResult.Err)
+	turnIncomplete := run.turnFailed || run.turnStarted && !run.turnCompleted
+	// Codex may handle a termination signal and exit with status 0 mid-turn.
+	stoppedByExit := !rootResult.Succeeded && cancellationExitError(rootResult.Err) || rootResult.Succeeded && turnIncomplete && !run.turnFailed
+	run.cancelConfirmed = stopping && cleanup.TerminationRequested && stoppedByExit
 	if cleanup.Scope == "windows_job" {
 		// A Job termination request alone is not confirmation. Preserve a root
 		// failure that exited with a different code while cancellation raced it.
@@ -638,7 +690,7 @@ func (p *Provider) finish(run *processRun) {
 	var payload []byte
 	var outcomeErr error
 	switch {
-	case rootResult.Succeeded && executionErr == nil && expectedCancellationWaitError(rootResult.Err, cancelErr):
+	case rootResult.Succeeded && !turnIncomplete && executionErr == nil && expectedCancellationWaitError(rootResult.Err, cancelErr):
 		eventType = EventProcessComplete
 		payload, _ = json.Marshal(map[string]string{"status": "completed", "native_session_id": run.ref.NativeProviderSessionID})
 	case stopping && cancelConfirmed && executionErr == nil:
@@ -652,6 +704,9 @@ func (p *Provider) finish(run *processRun) {
 		outcomeErr = errors.Join(rootResult.Err, executionErr)
 		if outcomeErr == nil {
 			outcomeErr = errors.New("Codex process exited unsuccessfully")
+			if turnIncomplete {
+				outcomeErr = errors.New("Codex exited without completing its turn")
+			}
 		}
 		if !rootResult.Succeeded && rootResult.HasExitCode && rootResult.ExitCode != 0 {
 			outcomeErr = errors.Join(&ProcessError{ExitCode: rootResult.ExitCode, Cause: rootResult.Err}, executionErr)
@@ -659,6 +714,9 @@ func (p *Provider) finish(run *processRun) {
 		run.mu.Lock()
 		failureReason := run.failureReason
 		run.mu.Unlock()
+		if failureReason == "" && turnIncomplete {
+			failureReason = "Codex exited without completing its turn"
+		}
 		if failureReason != "" {
 			outcomeErr = executionFailure{error: outcomeErr, reason: failureReason}
 		}
@@ -997,6 +1055,24 @@ func (p *Provider) Close(ctx context.Context, ref ports.SessionRef) error {
 	}
 	p.mu.Unlock()
 	return errors.Join(waitErr, processCancelError(run, waitErr))
+}
+
+// keptOutcomes is how many ended runs stay available to late Wait calls.
+const keptOutcomes = 32
+
+// Release lets an ended run be forgotten once newer ones have ended. An active
+// run is left alone.
+func (p *Provider) Release(ref ports.SessionRef) {
+	if run, err := p.getRun(ref); err != nil || !run.isFinished() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.released = append(p.released, ref.SessionID)
+	if len(p.released) > keptOutcomes {
+		delete(p.runs, p.released[0])
+		p.released = p.released[1:]
+	}
 }
 
 func (p *Provider) Wait(ctx context.Context, ref ports.SessionRef) error {

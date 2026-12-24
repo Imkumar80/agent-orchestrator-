@@ -4,8 +4,28 @@ The server obtains a renewable SQLite startup lease before provider setup and
 holds it for its lifetime. The lease enforces the existing single-daemon
 deployment decision when multiple processes point at the same database. If a
 live lease exists, the second process exits before recovery or serving HTTP.
-The lease is renewed every ten seconds and expires after thirty seconds if the
-owner crashes. Lease renewal failure initiates shutdown.
+The lease is renewed every ten seconds. A failed renewal is retried with backoff,
+and only thirty failures in a row, about five minutes, stop the server. A lease
+that expired unnoticed, as during a system sleep, is still held if nobody else
+claimed it. Finding another owner stops the server at once.
+
+The server also holds an operating system lock on `<database>.lock`, which the
+system releases when the process ends, however it ends. A server that gets this
+lock knows that a previous owner which used it is gone, so it takes over at once
+instead of waiting up to thirty seconds. Owners from older builds, and platforms
+without file locks, still use the wait. Keep the database on a local disk.
+
+## Agent processes after a server crash
+
+- Windows: agents belong to a job object that the system closes, with everything
+  in it, when the server ends.
+- Unix: a small `/bin/sh` guard per agent notices the end of the server and stops
+  the agent's process group, first with SIGTERM, a second later with SIGKILL.
+- Linux, additionally: before recovery, the server looks for processes that carry
+  the session marker of an unfinished session in their environment and stops them.
+
+A descendant that starts its own process group escapes the guard. On Linux the
+startup search still finds it if it kept its environment; elsewhere it does not.
 
 Recovery runs after SQLite migrations and provider registration, and before the
 HTTP listener starts. Terminal sessions are left unchanged. A pending or
@@ -22,7 +42,7 @@ restarts a task automatically.
 The Codex CLI adapter currently advertises no resume capability and keeps its
 process references only in memory. The persisted Codex thread ID is not proof
 of OS process ownership. Therefore stale Codex sessions are marked interrupted;
-recovery does not persist or kill PIDs, and it cannot reconnect to Codex after
+recovery does not store PIDs, and it cannot reconnect to Codex after
 an orchestrator crash. This avoids killing an unrelated process or launching a
 duplicate execution.
 
@@ -52,5 +72,4 @@ separate durable outcome journal or another persistence path. Shutdown does not
 claim a terminal state when persistence or termination was not confirmed.
 
 Events remain in-memory and non-durable. The service binds to loopback by
-default; exposing it beyond localhost requires authentication and
-authorization, which are not implemented in this phase.
+default; exposing it beyond localhost requires an API token.

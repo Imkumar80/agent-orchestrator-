@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/events"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/orchestrator"
+	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
 	"github.com/Imkumar80/agent-orchestrator-/internal/recovery"
@@ -37,6 +40,22 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	executionCtx, cancelExecution := context.WithCancel(context.Background())
 	defer cancelExecution()
 
+	// Held until this function returns, after everything below has closed.
+	var databaseLock *os.File
+	if cfg.SQLitePath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(cfg.SQLitePath), 0o700); err != nil {
+			return fmt.Errorf("create session database directory: %w", err)
+		}
+		var err error
+		if databaseLock, err = sqlite.LockDatabase(cfg.SQLitePath); errors.Is(err, sqlite.ErrDatabaseLocked) {
+			return fmt.Errorf("another orchestrator instance owns the SQLite database lease: %w", err)
+		} else if err != nil {
+			return err
+		}
+		if databaseLock != nil {
+			defer databaseLock.Close()
+		}
+	}
 	repository, err := sqlite.Open(executionCtx, sqlite.Config{Path: cfg.SQLitePath})
 	if err != nil {
 		return fmt.Errorf("open session database: %w", err)
@@ -48,7 +67,12 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	}
 	leaseNow := time.Now().UTC()
 	leaseTTL := 30 * time.Second
-	acquired, err := repository.AcquireStartupLease(executionCtx, owner, leaseNow, leaseNow.Add(leaseTTL))
+	acquire := repository.AcquireStartupLease
+	if databaseLock != nil {
+		// Our lock proves that a previous owner which used it has ended.
+		owner, acquire = sqlite.LockOwnerPrefix+owner, repository.TakeOverStartupLease
+	}
+	acquired, err := acquire(executionCtx, owner, leaseNow, leaseNow.Add(leaseTTL))
 	if err != nil {
 		_ = repository.Close()
 		return fmt.Errorf("acquire daemon startup lease: %w", err)
@@ -60,7 +84,13 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	leaseCtx, stopLease := context.WithCancel(executionCtx)
 	leaseLost := make(chan error, 1)
 	go renewLease(leaseCtx, repository, owner, leaseTTL, leaseLost, logger)
-	broker, err := events.NewBroker(events.Config{})
+	stopLeftoverAgents(executionCtx, repository, logger)
+	for _, name := range cfg.EnabledProviders {
+		if _, withheld := providers.AgentEnvironment(name, cfg.AgentEnvironment); len(withheld) > 0 {
+			logger.Info("agent does not see these server variables", "provider", name, "names", withheld, "setting", config.EnvAgentEnvironment)
+		}
+	}
+	broker, err := events.NewBroker(events.Config{BufferCapacity: 1024})
 	if err != nil {
 		stopLease()
 		_ = repository.ReleaseStartupLease(context.Background(), owner)
@@ -130,6 +160,7 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 		logger.Warn("session recovery issue", "session_id", issue.SessionID, "provider", issue.Provider, "category", issue.Category, "error", issue.Error)
 	}
 	tracked := newTrackedSessions(manager, logger)
+	tracked.limit = cfg.MaxActiveTasks
 	for _, id := range recoveryReport.RecoveredSessionIDs {
 		tracked.Track(id)
 	}
@@ -141,11 +172,12 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 		_ = repository.Close()
 		return fmt.Errorf("create coordinator: %w", err)
 	}
-	server, err := api.NewServer(api.Config{Address: cfg.HTTPAddress, Logger: logger}, api.Dependencies{
+	server, err := api.NewServer(api.Config{Address: cfg.HTTPAddress, Logger: logger, Token: cfg.APIToken}, api.Dependencies{
 		Coordinator: coordinator, Sessions: tracked, Events: broker, ExecutionContext: executionCtx, Providers: registry,
 		Memories:         memoryManager,
 		Diagnostics:      &readiness.Service{Config: cfg, DatabaseCheck: repository.Check},
 		InspectWorkspace: func(path string) (workspace.Result, error) { return workspace.Inspect(cfg.Workspace, path) },
+		ResolveWorkspace: taskDirectories(cfg, logger),
 	})
 	if err != nil {
 		_ = broker.Shutdown()
@@ -203,31 +235,92 @@ func stageError(stage string, err error) error {
 	return fmt.Errorf("%s: %w", stage, err)
 }
 
-func renewLease(ctx context.Context, repository *sqlite.Repository, owner string, ttl time.Duration, lost chan<- error, logger *slog.Logger) {
-	ticker := time.NewTicker(ttl / 3)
-	defer ticker.Stop()
+type leaseRenewer interface {
+	RenewStartupLease(ctx context.Context, owner string, now, expires time.Time) (bool, error)
+}
+
+// maxLeaseFailures is about five minutes of a database that cannot be written.
+// Attempts are counted instead of time, because the computer may have slept.
+const maxLeaseFailures = 30
+
+// renewLease keeps the lease until ctx ends. A failed attempt says nothing about
+// ownership and is retried; only a changed owner, or a database that stays
+// unusable, is reported as lost.
+func renewLease(ctx context.Context, repository leaseRenewer, owner string, ttl time.Duration, lost chan<- error, logger *slog.Logger) {
+	interval := ttl / 3
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			now := time.Now().UTC()
-			ok, err := repository.RenewStartupLease(ctx, owner, now, now.Add(ttl))
-			if err == nil && ok {
-				continue
-			}
-			if err == nil {
-				err = errors.New("lease ownership expired or changed")
-			}
-			wrapped := fmt.Errorf("renew daemon lease: %w", err)
-			logger.Error("daemon lease renewal failed; initiating shutdown", "error", wrapped)
-			select {
-			case lost <- wrapped:
-			default:
-			}
+		case <-timer.C:
+		}
+		now := time.Now().UTC()
+		ok, err := repository.RenewStartupLease(ctx, owner, now, now.Add(ttl))
+		if ctx.Err() != nil {
 			return
 		}
+		if err == nil && ok {
+			if failures > 0 {
+				logger.Info("daemon lease renewal recovered", "failed_attempts", failures)
+			}
+			failures = 0
+			timer.Reset(interval)
+			continue
+		}
+		if err != nil {
+			failures++
+			if failures < maxLeaseFailures {
+				logger.Warn("daemon lease renewal failed; retrying", "attempt", failures, "error", err)
+				timer.Reset(min(interval, interval/64<<min(failures, 6)))
+				continue
+			}
+			err = fmt.Errorf("%d attempts failed: %w", failures, err)
+		} else {
+			err = errors.New("another server owns the lease")
+		}
+		wrapped := fmt.Errorf("renew daemon lease: %w", err)
+		logger.Error("daemon lease lost; initiating shutdown", "error", wrapped)
+		select {
+		case lost <- wrapped:
+		default:
+		}
+		return
 	}
+}
+
+// stopLeftoverAgents ends agents that outlived a crashed server. It runs under
+// the lease and only looks for sessions of this database that never ended.
+func stopLeftoverAgents(ctx context.Context, repository *sqlite.Repository, logger *slog.Logger) {
+	sessions, _ := repository.List(ctx) // Recovery reports list errors.
+	var markers []string
+	for _, item := range sessions {
+		if !item.Status.Terminal() {
+			markers = append(markers, providers.SessionMarker+"="+string(item.ID))
+		}
+	}
+	if len(markers) == 0 {
+		return
+	}
+	if count := process.StopMarked(markers); count > 0 {
+		logger.Warn("stopped agent processes left over from a previous server", "processes", count)
+	}
+}
+
+// taskDirectories confines tasks to the configured workspace and the worktrees
+// of the run command. Without a workspace every directory is accepted.
+func taskDirectories(cfg config.Config, logger *slog.Logger) func(string) (string, error) {
+	if cfg.Workspace == "" {
+		logger.Warn("no workspace is configured, so tasks may use any directory", "setting", config.EnvWorkspace)
+		return nil
+	}
+	roots := []string{cfg.Workspace}
+	if worktrees, err := config.WorktreeRoot(); err == nil {
+		roots = append(roots, worktrees)
+	}
+	return func(path string) (string, error) { return workspace.Resolve(roots, path) }
 }
 
 // trackedSessions preserves the session manager's lifecycle ownership while
@@ -239,6 +332,8 @@ type trackedSessions struct {
 	mu        sync.Mutex
 	closing   bool
 	active    sync.WaitGroup
+	limit     int // Sessions that may run at once; zero means no limit.
+	running   int
 	ids       map[domain.SessionID]struct{}
 	closeOnce sync.Once
 	closeErr  error
@@ -265,33 +360,9 @@ func (s *trackedSessions) Track(id domain.SessionID) {
 }
 
 func (s *trackedSessions) CreateAndStart(ctx context.Context, task domain.Task) (domain.Session, error) {
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		return domain.Session{}, errors.New("application is shutting down")
-	}
-	s.active.Add(1)
-	s.mu.Unlock()
-	defer s.active.Done()
-
-	created, err := s.manager.Create(ctx, task)
-	s.mu.Lock()
-	if err == nil {
-		s.ids[created.ID] = struct{}{}
-	}
-	closing := s.closing
-	s.mu.Unlock()
-	if err != nil {
-		return created, err
-	}
-	if closing {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = s.manager.Close(cleanupCtx, created.ID)
-		latest, getErr := s.manager.Get(cleanupCtx, created.ID)
-		return latest, errors.Join(errors.New("application is shutting down"), getErr)
-	}
-	return s.manager.Start(ctx, created.ID, task)
+	return s.createAndStart(ctx, task, func(id domain.SessionID) (domain.Session, error) {
+		return s.manager.Start(ctx, id, task)
+	})
 }
 
 func (s *trackedSessions) CreateAndStartWithContext(ctx context.Context, task domain.Task, memoryContext string) (domain.Session, error) {
@@ -307,24 +378,40 @@ func (s *trackedSessions) CreateAndStartWithMemory(ctx context.Context, task dom
 }
 
 func (s *trackedSessions) createAndStart(ctx context.Context, task domain.Task, start func(domain.SessionID) (domain.Session, error)) (domain.Session, error) {
+	// A repeated request needs no slot: its session is already counted.
+	if existing, found, err := s.manager.ExistingSession(ctx, task); err != nil || found {
+		return existing, err
+	}
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
 		return domain.Session{}, errors.New("application is shutting down")
 	}
+	if s.limit > 0 && s.running >= s.limit {
+		s.mu.Unlock()
+		return domain.Session{}, domain.ErrTooManyTasks
+	}
+	s.running++
 	s.active.Add(1)
 	s.mu.Unlock()
 	defer s.active.Done()
 	created, err := s.manager.Create(ctx, task)
 	s.mu.Lock()
-	if err == nil {
+	if err != nil {
+		s.running--
+	} else {
 		s.ids[created.ID] = struct{}{}
 	}
 	closing := s.closing
 	s.mu.Unlock()
+	if errors.Is(err, session.ErrTaskExists) {
+		return created, nil // A simultaneous identical request came first.
+	}
 	if err != nil {
 		return created, err
 	}
+	// However it ends, the execution frees its slot once its outcome is stored.
+	defer func() { go s.finish(created.ID) }()
 	if closing {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -333,6 +420,16 @@ func (s *trackedSessions) createAndStart(ctx context.Context, task domain.Task, 
 		return latest, errors.Join(errors.New("application is shutting down"), getErr)
 	}
 	return start(created.ID)
+}
+
+func (s *trackedSessions) finish(id domain.SessionID) {
+	ended, err := s.manager.WaitOutcome(context.Background(), id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running--
+	if err == nil && ended.Status.Terminal() {
+		delete(s.ids, id) // Shutdown has nothing left to close.
+	}
 }
 
 func (s *trackedSessions) Get(ctx context.Context, id domain.SessionID) (domain.Session, error) {

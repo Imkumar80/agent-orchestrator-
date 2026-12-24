@@ -22,7 +22,7 @@ func (c *Client) Diagnostics(ctx context.Context, probe bool) (readiness.Report,
 	if probe {
 		method, path = "POST", "/api/v1/diagnostics/probe"
 	}
-	err := c.request(ctx, method, path, nil, &v)
+	err := c.send(ctx, c.slow, method, path, nil, &v)
 	return v, err
 }
 func (c *Client) InspectWorkspace(ctx context.Context, path string) (workspace.Result, error) {
@@ -32,7 +32,7 @@ func (c *Client) InspectWorkspace(ctx context.Context, path string) (workspace.R
 }
 func (c *Client) TestModel(ctx context.Context, name domain.AgentProvider, work string) (TaskResponse, error) {
 	var v TaskResponse
-	err := c.request(ctx, "POST", "/api/v1/diagnostics/model-test", map[string]any{"provider": name, "workspace": work, "confirm_cost": true}, &v)
+	err := c.send(ctx, c.slow, "POST", "/api/v1/diagnostics/model-test", map[string]any{"provider": name, "workspace": work, "confirm_cost": true}, &v)
 	return v, err
 }
 func (c *Client) RecordModelTest(ctx context.Context, id domain.SessionID) (bool, error) {

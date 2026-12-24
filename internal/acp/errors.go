@@ -22,6 +22,29 @@ var (
 	ErrModelUnavailable = errors.New("ACP model is unavailable")
 )
 
+// DefaultMaxFrameBytes is the largest message accepted when none is configured.
+const DefaultMaxFrameBytes = 8 << 20
+
+// CallError names the protocol method whose request failed.
+type CallError struct {
+	Method string
+	Err    error
+}
+
+func (e *CallError) Error() string { return "ACP " + e.Method + ": " + e.Err.Error() }
+func (e *CallError) Unwrap() error { return e.Err }
+
+// StrayOutputError reports a line on the protocol stream that is not JSON-RPC.
+// Unlike a malformed message, it does not affect the connection.
+type StrayOutputError struct {
+	Bytes int
+	Text  string // The start of the line; it may contain sensitive output.
+}
+
+func (e *StrayOutputError) Error() string {
+	return fmt.Sprintf("agent wrote %d bytes that are not a protocol message", e.Bytes)
+}
+
 const (
 	ParseError       = -32700
 	InvalidRequest   = -32600

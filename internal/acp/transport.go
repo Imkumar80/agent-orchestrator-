@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -25,7 +27,10 @@ type Stream interface {
 }
 
 type TransportConfig struct {
-	MaxFrameBytes  int
+	MaxFrameBytes int
+	// StallTimeout bounds how long a full queue may make no progress. Until then
+	// the transport stops reading, so the peer is slowed down by its own pipe.
+	StallTimeout   time.Duration
 	QueueCapacity  int
 	MaxPending     int
 	RequestWorkers int
@@ -82,7 +87,10 @@ func NewTransport(stream Stream, config TransportConfig) (*Transport, error) {
 		return nil, errors.New("ACP stream is required")
 	}
 	if config.MaxFrameBytes == 0 {
-		config.MaxFrameBytes = 4 << 20
+		config.MaxFrameBytes = DefaultMaxFrameBytes
+	}
+	if config.StallTimeout == 0 {
+		config.StallTimeout = 4 * time.Second
 	}
 	if config.QueueCapacity == 0 {
 		config.QueueCapacity = 64
@@ -93,7 +101,7 @@ func NewTransport(stream Stream, config TransportConfig) (*Transport, error) {
 	if config.RequestWorkers == 0 {
 		config.RequestWorkers = 4
 	}
-	if config.MaxFrameBytes < 128 || config.MaxFrameBytes > 64<<20 || config.QueueCapacity < 1 || config.MaxPending < 1 || config.RequestWorkers < 1 || config.RequestWorkers > 64 {
+	if config.StallTimeout < 0 || config.MaxFrameBytes < 128 || config.MaxFrameBytes > 64<<20 || config.QueueCapacity < 1 || config.MaxPending < 1 || config.RequestWorkers < 1 || config.RequestWorkers > 64 {
 		return nil, errors.New("invalid ACP transport bounds")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,6 +175,41 @@ func (t *Transport) diagnostic(err error) {
 	default:
 		t.fail(errors.Join(ErrBackpressure, err))
 	}
+}
+
+// stray reports output that is not JSON-RPC at all, such as a log line. It is
+// never fatal: a report that does not fit in the queue is dropped.
+func (t *Transport) stray(frame []byte) {
+	text := frame
+	if len(text) > 500 {
+		text = text[:500]
+	}
+	select {
+	case t.errors <- &StrayOutputError{Bytes: len(frame), Text: strings.ToValidUTF8(string(text), "")}:
+	default:
+	}
+}
+
+// enqueue applies backpressure when the queue is full. Only a queue that makes
+// no progress for the whole stall timeout ends the connection.
+func (t *Transport) enqueue(queue chan<- envelope, e envelope) bool {
+	select {
+	case queue <- e:
+		return true
+	case <-t.done:
+		return false
+	default:
+	}
+	timer := time.NewTimer(t.config.StallTimeout)
+	defer timer.Stop()
+	select {
+	case queue <- e:
+		return true
+	case <-t.done:
+	case <-timer.C:
+		t.fail(ErrBackpressure)
+	}
+	return false
 }
 
 func (t *Transport) send(ctx context.Context, e envelope) error {
@@ -265,12 +308,12 @@ func (t *Transport) Call(ctx context.Context, method string, params any, result 
 	}
 	defer func() { t.mu.Lock(); delete(t.pending, key); t.mu.Unlock() }()
 	if err = t.send(ctx, envelope{JSONRPC: "2.0", ID: id, Method: method, Params: p}); err != nil {
-		return err
+		return &CallError{Method: method, Err: err}
 	}
 	select {
 	case r := <-ch:
 		if r.err != nil {
-			return r.err
+			return &CallError{Method: method, Err: r.err}
 		}
 		if result == nil {
 			return nil
@@ -280,7 +323,7 @@ func (t *Transport) Call(ctx context.Context, method string, params any, result 
 		}
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return &CallError{Method: method, Err: ctx.Err()}
 	}
 }
 
@@ -403,7 +446,12 @@ func (t *Transport) readLoop() {
 			break
 		}
 		frame = bytes.TrimSuffix(frame, []byte{'\n'})
-		if len(bytes.TrimSpace(frame)) == 0 {
+		trimmed := bytes.TrimSpace(frame)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] != '{' && trimmed[0] != '[' {
+			t.stray(trimmed)
 			continue
 		}
 		e, err := decodeEnvelope(frame)
@@ -446,12 +494,7 @@ func (t *Transport) readLoop() {
 		if e.ID != nil {
 			queue = t.requests
 		}
-		select {
-		case queue <- e:
-		case <-t.done:
-			return
-		default:
-			t.fail(ErrBackpressure)
+		if !t.enqueue(queue, e) {
 			return
 		}
 	}

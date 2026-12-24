@@ -83,6 +83,10 @@ func (h *Handler) modelTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task := domain.Task{ID: domain.TaskID("readiness_" + hex.EncodeToString(nonce[:])), Provider: input.Provider, Description: "Reply with exactly ORCHESTRATOR_READY. Do not use tools or inspect, create, edit or delete files.", WorkingDirectory: input.Workspace, CreatedAt: time.Now().UTC()}
+	if err := h.confine(&task); err != nil {
+		writeMappedError(w, err)
+		return
+	}
 	session, err := h.coordinator.Execute(h.execContext, task)
 	if err != nil {
 		writeMappedError(w, err)

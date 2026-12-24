@@ -19,6 +19,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers/codex"
 )
 
@@ -186,7 +187,7 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		return v
 	}
 	if builtInCodex {
-		v.Authentication = codexAuthentication(ctx, executable, args, nil)
+		v.Authentication = codexAuthentication(ctx, executable, args, environment(c, name, nil))
 		if v.Authentication.State == "authenticated" {
 			v.Session = Fact{State: "not_applicable", Detail: "Codex starts native threads at task execution."}
 			v.CanSubmit = true
@@ -197,7 +198,7 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		// The ACP bridge shares the Codex CLI's login. CODEX_PATH selects the CLI
 		// it runs; without either CLI the login state stays unknown.
 		if cli, cliArgs, cliErr := codex.DiagnosticCommand(definition.Environment["CODEX_PATH"]); cliErr == nil {
-			v.Authentication = codexAuthentication(ctx, cli, cliArgs, environment(definition.Environment))
+			v.Authentication = codexAuthentication(ctx, cli, cliArgs, environment(c, name, definition.Environment))
 		}
 	}
 	if name == domain.ProviderClaude {
@@ -218,7 +219,7 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 			}
 		}
 		if authExecutable != "" {
-			data, _, clean := command(ctx, authExecutable, authArgs, environment(definition.Environment))
+			data, _, clean := command(ctx, authExecutable, authArgs, environment(c, name, definition.Environment))
 			var status struct {
 				LoggedIn *bool `json:"loggedIn"`
 			}
@@ -239,7 +240,7 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		v.Session = Fact{State: "unknown", Remediation: "Configure an explicit existing workspace."}
 		return v
 	}
-	if acpProbe(ctx, executable, args, work, environment(definition.Environment), definition.AuthMethodID) {
+	if acpProbe(ctx, executable, args, work, environment(c, name, definition.Environment), definition.AuthMethodID) {
 		v.Session = Fact{State: "initialized", Detail: "ACP v1 initialize and native session/new succeeded; this is not model readiness."}
 		if definition.AuthMethodID != "" {
 			v.Authentication = Fact{State: "authenticated", Detail: "Explicitly selected, advertised ACP agent authentication method succeeded."}
@@ -267,12 +268,12 @@ func codexAuthentication(ctx context.Context, executable string, args, env []str
 	return Fact{State: "unknown", Remediation: "The configured CLI did not return a recognized login status. Verify its version and supported login status command; raw output is not displayed."}
 }
 
-func environment(overrides map[string]string) []string {
-	if len(overrides) == 0 {
-		return nil
-	}
+// environment is what the agent itself would get, so a probe does not pass on a
+// credential that is withheld from tasks.
+func environment(c config.Config, name domain.AgentProvider, overrides map[string]string) []string {
+	base, _ := providers.AgentEnvironment(name, c.AgentEnvironment)
 	env := []string{}
-	for _, entry := range os.Environ() {
+	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
 		replace := false
 		for k := range overrides {
