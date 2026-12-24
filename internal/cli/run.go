@@ -193,6 +193,10 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		testErr := command.Run()
 		if testErr == nil {
 			failure = nil
+			// Leave only the agent's work, so accept can tell later edits apart.
+			if err := dropUnstaged(ctx, worktree); err != nil {
+				return err
+			}
 			break
 		}
 		failure = fmt.Errorf("tests failed: %w", testErr)
@@ -209,10 +213,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			break
 		}
 		// Drop what the tests changed, returning to the staged agent work.
-		if _, err := git(ctx, worktree, "checkout", "--", "."); err != nil {
-			return err
-		}
-		if _, err := git(ctx, worktree, "clean", "-fdq"); err != nil {
+		if err := dropUnstaged(ctx, worktree); err != nil {
 			return err
 		}
 		task.Context = "" // Out of date once the agent has changed the code.
@@ -251,9 +252,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			fmt.Fprintf(r.Out, "\nWARNING: the agent changed a test file: %s", path)
 		}
 	}
-	result := "PASSED"
+	result, keep := "PASSED", fmt.Sprintf("To keep:    agent-orchestrator accept %s\n", id)
 	if failure != nil {
-		result = "NOT PASSED"
+		result, keep = "NOT PASSED", ""
 	}
 	tokens := usageText(used)
 	if used.Total() == 0 && !usageKnown {
@@ -261,8 +262,17 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	} else if !usageKnown {
 		tokens += ", some attempts not reported"
 	}
-	fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nWorktree  %s\nBranch    %s (changes staged, not committed or merged)\nTo discard: git worktree remove --force \"%s\", then git branch -D %s\n", result, tokens, worktree, branch, worktree, branch)
+	fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nWorktree  %s\nBranch    %s (changes staged, not committed or merged)\n%sTo discard: git worktree remove --force \"%s\", then git branch -D %s\n", result, tokens, worktree, branch, keep, worktree, branch)
 	return failure
+}
+
+// dropUnstaged returns the run's worktree to the staged agent work.
+func dropUnstaged(ctx context.Context, worktree string) error {
+	if _, err := git(ctx, worktree, "checkout", "--", "."); err != nil {
+		return err
+	}
+	_, err := git(ctx, worktree, "clean", "-fdq")
+	return err
 }
 
 // continues reports whether the provider can continue an ended conversation.

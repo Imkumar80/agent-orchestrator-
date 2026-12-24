@@ -323,6 +323,19 @@ or merged. The agent starts from the last commit, so commit your work first. A
 warning lists changed files that look like tests, but check the diff yourself; a pass
 only means the command succeeded.
 
+### Keep a result
+
+After reading the diff, merge a run into your current branch with the task ID it printed:
+
+```powershell
+go run ./cmd/orchestrator accept TASK_ID
+```
+
+This commits the agent's work, merges it, and removes the run's worktree and branch. It
+never pushes. It stops without merging if the run did not pass (`--force` overrides
+this), you have uncommitted changes, the worktree was edited after the run, or the merge
+conflicts. The server does not need to be running.
+
 ### Optional: open the interactive dashboard
 
 With the server running, start the terminal UI from another window:

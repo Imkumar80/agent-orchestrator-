@@ -106,6 +106,9 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	if args[0] == "serve" {
 		return r.serve(ctx, args[1:])
 	}
+	if args[0] == "accept" {
+		return r.accept(ctx, args[1:])
+	}
 	apiClient, err := client.New(server)
 	if err != nil {
 		return err
@@ -171,6 +174,7 @@ Commands:
   start                         Start/check daemon, run doctor and launch TUI
   serve                         Start the orchestration HTTP server
   run                           Run a task in a git worktree, then test the result
+  accept TASK_ID                Merge the result of a run and remove its worktree
   task create                   Create and start a task
   session get <session_id>      Show a session
   session cancel <session_id>  Interrupt a session
