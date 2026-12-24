@@ -4,7 +4,8 @@ All settings are described in [acp-runtime-configuration.md](acp-runtime-configu
 
 Tested on 2026-12-24, on Windows 11 with Node 22.13.1: `@agentclientprotocol/codex-acp`
 2.18.0, logged in through the Codex CLI, with the model `gpt-6-luna`.
-No other ACP agent has been run with this project.
+Claude was tested on the same day; see [Claude](#claude). No other ACP agent has been
+run with this project.
 
 ## Set up
 
@@ -75,9 +76,54 @@ not its command.
 | Loading an earlier session; crashes; malformed messages | No | Yes |
 | Linux | No | Yes |
 
+## Claude
+
+Claude Code does not speak ACP itself. The official adapter does:
+`@agentclientprotocol/claude-agent-acp`. Tested with version 0.119.2, Claude Code
+2.1.358, a Claude subscription login and the model `haiku`.
+
+```powershell
+npm install --prefix C:/tools/claude-agent-acp --save-exact --ignore-scripts --omit=optional @agentclientprotocol/claude-agent-acp@0.119.2
+claude auth login
+```
+
+`--omit=optional` skips a second copy of Claude Code, so `CLAUDE_CODE_EXECUTABLE` must
+name your installed one, version 2.1.327 or newer. Copy `configs/claude-acp.example.json`,
+correct its paths, then:
+
+```powershell
+$env:ORCHESTRATOR_ENABLED_PROVIDERS = "codex,claude"
+$env:ORCHESTRATOR_ACP_CONFIG = Get-Content -Raw my-claude-acp.json
+go run ./cmd/orchestrator serve
+# In another terminal:
+go run ./cmd/orchestrator run --provider claude --description "Fix ..." -- go test ./...
+```
+
+**Always set `mode`.** The adapter started in `auto`, where Claude approves actions
+itself: with `permission_policy` set to `deny`, it ran a shell command without asking.
+In `default` it asked before edits and before commands that change something. It ran
+read-only commands without asking. The adapter also offers `bypassPermissions`; do not use it here.
+
+| Behaviour | codex-acp 2.18.0 | claude-agent-acp 0.119.2 |
+|---|---|---|
+| Handshake | ACP v1 | ACP v1 |
+| Mode when none is set | Varies by folder | `auto` |
+| Modes | `read-only`, `workspace-write`, `agent`, `agent-full-access` | `default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions` |
+| Model selection | Yes | Yes |
+| Streaming | Yes | Yes |
+| After a refused command | Ends the turn; the session fails | Carries on; the session can still complete |
+| Cancel during a reply or a command | Yes, processes ended | Yes, processes ended |
+| Tokens | At the end of a turn | At the end of a turn |
+| Tokens of a cancelled turn | Not always reported | Reported when a command was cancelled, not during a reply |
+| Sandbox of its own | Yes | Not seen; do not assume one on Windows |
+
+Also verified with Claude: accepted, failed and refused tasks; killing the server during
+a command (its processes ended, and the session was `interrupted` after the restart);
+and that with both adapters configured, each received only its own login variables.
+Not verified: retries, loading an earlier session, large tasks, and Linux.
+
 ## Limits
 
-- codex-acp ends the turn when a command is refused, so the task fails.
 - The agent reports tokens at the end of a turn. `--budget` therefore stops ACP runs
   only between attempts, and a cancelled turn may report no usage.
 - ACP Codex does not get the Go build cache that the built-in adapter sets up, so
@@ -89,7 +135,7 @@ not its command.
 | Message | What to do |
 |---|---|
 | `the agent does not offer the requested model` or `mode` | Use a value that the agent and your account offer |
-| `... permission request(s) were refused by policy` | Use a mode that fits the task, or `allow_edits` |
+| `... permission request(s) ... were not granted` or `were refused by policy` | Use a mode that fits the task, or `allow_edits` |
 | The model is not supported with your account | Set `model`; the bridge otherwise uses your Codex default |
 | A `.cmd` or `.bat` executable is rejected | Use `node.exe` with the script's path in `args` |
 

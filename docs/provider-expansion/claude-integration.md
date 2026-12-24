@@ -1,5 +1,9 @@
 # Claude Agent ACP integration
 
+> **Superseded on 2026-12-24.** This records an earlier attempt that was blocked on
+> authentication. Claude has since completed real tasks; see
+> [real-acp.md](real-acp.md#claude) for setup and results.
+
 ## Acceptance status
 
 Phase 13E is **blocked on interactive authentication for model-backed acceptance**.

@@ -84,8 +84,9 @@ Run it only after deciding to approve that usage:
 
 Readiness evidence is scoped to this daemon and deployment, not a permanent model
 entitlement. The test checks a completed provider task; it is not an exhaustive
-model/tool certification. Claude currently lacks authenticated live acceptance
-in this environment. OpenCode/Hermes live compatibility is not claimed.
+model/tool certification. Claude and Codex have completed real tasks through ACP, with
+the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
+OpenCode/Hermes live compatibility is not claimed.
 
 The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
 Providers, Doctor, Settings, Workspace Results and Help. In Providers/Doctor, `p`

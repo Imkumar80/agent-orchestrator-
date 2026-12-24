@@ -304,6 +304,8 @@ func TestRunStopsAgentAtBudget(t *testing.T) {
 			fmt.Fprint(w, `{"status":"ok"}`)
 		case r.URL.Path == "/api/v1/providers":
 			fmt.Fprint(w, `{"providers":[{"name":"codex","available":true}]}`)
+		case strings.HasSuffix(r.URL.Path, "/events"):
+			http.NotFound(w, r) // Requested alongside the polls counted below.
 		case strings.HasSuffix(r.URL.Path, "/cancel"):
 			cancels++
 			fmt.Fprint(w, `{"accepted":true}`)

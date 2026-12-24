@@ -28,7 +28,7 @@ func TestClaudeExampleUsesGenericACPV1Explicitly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ACP == nil || cfg.ACP.Name != domain.AgentProvider("claude") || len(cfg.ACP.Args) != 0 || cfg.ACP.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] != "v1" || cfg.ACP.AuthMethodID != "" {
+	if cfg.ACP == nil || cfg.ACP.Name != domain.AgentProvider("claude") || cfg.ACP.Login != "claude" || cfg.ACP.Mode != "default" || cfg.ACP.PermissionPolicy != "allow_edits" || cfg.ACP.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] != "v1" || cfg.ACP.AuthMethodID != "" {
 		t.Fatalf("incorrect generic v1 configuration: %+v", cfg.ACP)
 	}
 	if !reflect.DeepEqual(cfg.EnabledProviders, []domain.AgentProvider{domain.ProviderCodex, "claude"}) {

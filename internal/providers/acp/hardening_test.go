@@ -57,12 +57,13 @@ func TestUpdateBurstsAreDeliveredInOrder(t *testing.T) {
 			if test.delay > 0 { // A consumer that is slower than the agent, but alive.
 				out.hook = func(context.Context, domain.AgentEvent) error { time.Sleep(test.delay); return nil }
 			}
-			ref, err := p.Start(bounded(t), request)
+			// The context given to Start covers the whole run, not only its start.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			ref, err := p.Start(ctx, request)
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
 			if err := p.Wait(ctx, ref); err != nil {
 				t.Fatalf("a healthy agent was failed: %v (backpressure %t)", err, errors.Is(err, protocol.ErrBackpressure))
 			}
@@ -79,12 +80,13 @@ func TestLoadReplaysLongHistory(t *testing.T) {
 				c.LoadSessionID = "existing-conversation"
 				c.Environment["ORCH_ACP_HISTORY"] = strconv.Itoa(updates)
 			})
-			ref, err := p.Start(bounded(t), request)
+			// The context given to Start covers the whole run, not only its start.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			ref, err := p.Start(ctx, request)
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
 			if err := p.Wait(ctx, ref); err != nil {
 				t.Fatal(err)
 			}
