@@ -4,7 +4,7 @@ All settings are described in [acp-runtime-configuration.md](acp-runtime-configu
 
 Tested on 2026-12-24, on Windows 11 with Node 22.13.1: `@agentclientprotocol/codex-acp`
 2.18.0, logged in through the Codex CLI, with the model `gpt-6-luna`.
-Claude was tested on the same day; see [Claude](#claude). Google Antigravity has run two
+Claude was tested on the same day; see [Claude](#claude). Google Antigravity has run a few
 small tasks; see [Antigravity](#antigravity). No other ACP agent has been run with this
 project.
 
@@ -125,16 +125,16 @@ Not verified: retries, loading an earlier session, large tasks, and Linux.
 
 ## Antigravity
 
-Google's Antigravity CLI speaks ACP itself. Tested on 2026-12-25 with version 1.6.2, on
+Google's Antigravity CLI speaks ACP itself. Tested on 2026-12-25 with versions 1.6.2 and 1.6.4, on
 Windows only, with a personal Google account, Gemini Hydrogen, low thinking and `default`
-mode. **Two small tasks were run, so treat it as experimental.**
+mode. **Only a few small tasks were run, so treat it as experimental.**
 
 ### Install and sign in
 
 1. Install it with [Google's instructions](https://antigravity.google/docs/cli/install).
    The installer fetches the current version, which may not be the tested one, and
-   normally puts it in `%LOCALAPPDATA%\agy\bin`. The tests used the standalone 1.6.2
-   executable, not an installed copy.
+   normally puts it in `%LOCALAPPDATA%\agy\bin`. Version 1.6.4 was tested installed
+   there, and 1.6.2 as a standalone executable.
 2. Run `agy` once in a terminal and sign in with Google. Never put a key or token in the
    configuration.
 
@@ -160,7 +160,7 @@ mode. **Two small tasks were run, so treat it as experimental.**
    go run ./cmd/orchestrator serve
    # In another terminal:
    go run ./cmd/orchestrator doctor --probe
-   go run ./cmd/orchestrator run --provider antigravity --description "Fix ..." -- go test ./...
+   go run ./cmd/orchestrator run --provider antigravity --description "DESCRIBE A REAL TASK HERE" -- go test ./...
    ```
 
 `thinking_level` can be `low`, `medium`, `high` or `xhigh`. Without it, Antigravity used
@@ -178,7 +178,7 @@ The example uses `deny`, so **the agent can answer but not edit**. For coding ta
 | `auto` | Approves edits and commands it considers safe. Not recommended here. |
 | `plan` | Plans before executing |
 
-In the two tasks, `default` asked before an edit and before a command.
+In the test tasks, `default` asked before an edit and before a command.
 
 ### The Google login
 
@@ -201,14 +201,16 @@ On Windows, Antigravity keeps its login in Windows Credential Manager, as
 |---|---|---|
 | Handshake, session, model selection | Yes | Yes |
 | Streaming, tokens at the end of a turn | Yes | Yes |
-| An edit approved and a command refused; task passes its tests | Yes | Yes |
-| Cancel during a reply: `interrupted` in 0.1 s, processes ended, tokens reported | Yes | Yes |
-| `thinking_level` | Same request sent by a test program, not yet by this setting | Yes |
-| `doctor --probe`, using this setting | No | Yes |
+| An edit approved; task passes its tests and is accepted | Yes | Yes |
+| A command refused | Yes, 1.6.2 | Yes |
+| Cancel during a reply: `interrupted` in 0.1 s, processes ended, tokens reported | Yes, 1.6.2 | Yes |
+| `thinking_level` set to `low`, and `doctor --probe` with it | Yes, 1.6.4 | Yes |
+| Task that changes nothing: NOT PASSED, no retry | Yes, 1.6.4 | Yes |
 | Cancel during a command or an edit | No | No |
-| Failed tests, retries, `accept`, server crash, large tasks, other agents at the same time, Linux | No | Partly |
+| Failed tests, retries, server crash, large tasks, other agents at the same time, Linux | No | Partly |
 
-It is also not known whether `--disable-telemetry` turns off all telemetry.
+The two coding tasks, fixes of one and three lines, used about 26,000 and 39,000 tokens,
+much of it cached input. It is not known whether `--disable-telemetry` turns off all telemetry.
 
 ## Limits
 

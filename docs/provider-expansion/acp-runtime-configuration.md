@@ -2,7 +2,7 @@
 
 Any program that speaks ACP v1 over stdin and stdout can be configured. **Being
 accepted by the configuration does not mean it works:** only codex-acp 2.18.0,
-claude-agent-acp 0.119.2 and Antigravity CLI 1.6.2 (two small tasks) have been run for real ([results](real-acp.md)).
+claude-agent-acp 0.119.2 and Antigravity CLI 1.6.2 and 1.6.4 (a few small tasks) have been run for real ([results](real-acp.md)).
 
 Set `ORCHESTRATOR_ACP_CONFIG` to one JSON object, or to an array with one object per
 provider name, and list the names in `ORCHESTRATOR_ENABLED_PROVIDERS`. The setup
