@@ -74,7 +74,7 @@ func (f *taskForm) setFocus(focus int) tea.Cmd {
 }
 
 func (f taskForm) availableProvider(index int) bool {
-	return index >= 0 && index < len(f.providers) && f.providers[index].Available && f.providers[index].Name.Validate() == nil
+	return index >= 0 && index < len(f.providers) && f.providers[index].Available && f.providers[index].Readiness != nil && f.providers[index].Readiness.CanSubmit && f.providers[index].Name.Validate() == nil
 }
 
 func (f *taskForm) moveProvider(delta int) {
@@ -231,7 +231,13 @@ func (f taskForm) providerView(theme theme) string {
 	for i, provider := range f.providers {
 		status := theme.danger.Render("unavailable")
 		if provider.Available && provider.Name.Validate() == nil {
-			status = theme.success.Render("available")
+			status = theme.warning.Render("configured; readiness unverified (Doctor: p)")
+			if provider.Readiness != nil {
+				status = theme.warning.Render("auth=" + provider.Readiness.Authentication.State + " session=" + provider.Readiness.Session.State + " model=" + provider.Readiness.Model.State)
+				if provider.Readiness.CanSubmit {
+					status = theme.success.Render("available; auth=" + provider.Readiness.Authentication.State + " model=" + provider.Readiness.Model.State)
+				}
+			}
 		}
 		name := string(provider.Name)
 		if i == f.provider {
@@ -258,7 +264,14 @@ func (f *taskForm) beginProviderLoad(ctx context.Context, api taskAPI) tea.Cmd {
 			return taskProvidersLoadedMsg{requestID: requestID, err: fmt.Errorf("HTTP client is unavailable")}
 		}
 		providers, err := api.ListProviders(ctx)
-		return taskProvidersLoadedMsg{requestID: requestID, providers: providers, err: err}
+		work := ""
+		if operations, ok := api.(operationalAPI); ok {
+			report, e := operations.Diagnostics(ctx, false)
+			if e == nil {
+				work = report.WorkspaceRoot
+			}
+		}
+		return taskProvidersLoadedMsg{requestID: requestID, providers: providers, err: err, workspace: work}
 	}
 }
 

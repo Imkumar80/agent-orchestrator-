@@ -15,6 +15,7 @@ const (
 	SessionStarting        SessionStatus = "starting"
 	SessionRunning         SessionStatus = "running"
 	SessionWaitingForInput SessionStatus = "waiting_for_input"
+	SessionCancelling      SessionStatus = "cancelling"
 	SessionCompleted       SessionStatus = "completed"
 	SessionFailed          SessionStatus = "failed"
 	SessionInterrupted     SessionStatus = "interrupted"
@@ -23,7 +24,7 @@ const (
 // Valid reports whether s is a defined session lifecycle state.
 func (s SessionStatus) Valid() bool {
 	switch s {
-	case SessionPending, SessionStarting, SessionRunning, SessionWaitingForInput,
+	case SessionPending, SessionStarting, SessionRunning, SessionWaitingForInput, SessionCancelling,
 		SessionCompleted, SessionFailed, SessionInterrupted:
 		return true
 	default:
@@ -52,6 +53,42 @@ type Session struct {
 	CreatedAt               time.Time     `json:"created_at"`
 	UpdatedAt               time.Time     `json:"updated_at"`
 	Error                   *ErrorInfo    `json:"error,omitempty"`
+	MemoryTrace             *SessionMemoryTrace `json:"memory_trace,omitempty"`
+	Usage                   *TokenUsage `json:"usage,omitempty"`
+}
+
+// TokenUsage is the provider-reported token total for one session. A nil
+// Session.Usage means the provider reported nothing, not that the run was free.
+// CachedInputTokens and CacheWriteInputTokens are included in InputTokens, and
+// ReasoningOutputTokens is included in OutputTokens.
+type TokenUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+}
+
+// Total returns all tokens processed, counting cached input at full size.
+func (u TokenUsage) Total() int64 { return u.InputTokens + u.OutputTokens }
+
+// SessionMemoryTrace is an immutable record of context selected for one run.
+// SuppliedToAdapter means included in the provider execution request, not read by the agent.
+type SessionMemoryTrace struct {
+	Status string `json:"status"`
+	MaxBytes int `json:"max_bytes"`
+	Truncated bool `json:"truncated"`
+	SuppliedToAdapter bool `json:"supplied_to_adapter"`
+	Items []SessionMemoryItem `json:"items"`
+}
+
+type SessionMemoryItem struct {
+	ID MemoryID `json:"id"`
+	Content string `json:"content"`
+	Metadata []byte `json:"metadata,omitempty"`
+	Reasons []string `json:"reasons,omitempty"`
+	Score int `json:"score"`
+	Order int `json:"order"`
 }
 
 // Validate checks the session's durable invariants.
@@ -103,14 +140,17 @@ func canTransition(from, to SessionStatus) bool {
 	case SessionPending:
 		return to == SessionStarting || to == SessionFailed || to == SessionInterrupted
 	case SessionStarting:
-		return to == SessionRunning || to == SessionWaitingForInput ||
+		return to == SessionRunning || to == SessionWaitingForInput || to == SessionCancelling ||
 			to == SessionFailed || to == SessionInterrupted
 	case SessionRunning:
-		return to == SessionWaitingForInput || to == SessionCompleted ||
+		return to == SessionWaitingForInput || to == SessionCancelling || to == SessionCompleted ||
 			to == SessionFailed || to == SessionInterrupted
 	case SessionWaitingForInput:
-		return to == SessionRunning || to == SessionCompleted ||
+		return to == SessionRunning || to == SessionCancelling || to == SessionCompleted ||
 			to == SessionFailed || to == SessionInterrupted
+	case SessionCancelling:
+		return to == SessionRunning || to == SessionWaitingForInput ||
+			to == SessionCompleted || to == SessionFailed || to == SessionInterrupted
 	default:
 		return false
 	}

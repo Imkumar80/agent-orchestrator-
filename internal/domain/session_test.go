@@ -54,6 +54,7 @@ func TestSessionTransitionAllowedLifecycle(t *testing.T) {
 		SessionStarting,
 		SessionRunning,
 		SessionWaitingForInput,
+		SessionCancelling,
 		SessionRunning,
 		SessionCompleted,
 	}

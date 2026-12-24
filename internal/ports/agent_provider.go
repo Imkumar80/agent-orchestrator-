@@ -41,6 +41,12 @@ func (e *ProviderStartupError) Unwrap() error {
 // AgentProvider controls one provider-native execution through a stable
 // orchestrator session identity. Provider implementations own their native
 // protocol and must not change the canonical SessionID.
+// Implementations must honor each operation context and return when it is
+// canceled. Cancellation is cooperative; callers cannot forcibly stop an
+// adapter's arbitrary Go goroutine if it ignores context.
+// Close must return nil only when execution termination is confirmed. Providers
+// whose close operation merely acknowledges a stop request must implement
+// AgentExecutionWaiter; the manager will not infer termination from the ack.
 type AgentProvider interface {
 	Name() domain.AgentProvider
 	Capabilities() domain.AgentCapabilities
@@ -57,6 +63,19 @@ type AgentProvider interface {
 // the final lifecycle state without interpreting provider event payloads.
 type AgentExecutionWaiter interface {
 	Wait(ctx context.Context, session SessionRef) error
+}
+
+// AgentUsageReporter is an optional capability for providers that report token
+// usage. It is read after Wait returns; false means no usage was reported.
+type AgentUsageReporter interface {
+	Usage(session SessionRef) (domain.TokenUsage, bool)
+}
+
+// AgentInterruptRequester is an optional asynchronous cancellation capability.
+// A nil result means the provider accepted the request, not that execution ended.
+// Implementations must also implement AgentExecutionWaiter.
+type AgentInterruptRequester interface {
+	RequestInterrupt(ctx context.Context, session SessionRef) error
 }
 
 // StartRequest contains the canonical session identity and task for a new

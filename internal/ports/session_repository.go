@@ -12,4 +12,6 @@ type SessionRepository interface {
 	Create(ctx context.Context, session domain.Session) error
 	Get(ctx context.Context, id domain.SessionID) (domain.Session, error)
 	Update(ctx context.Context, session domain.Session) error
+	SaveMemoryTrace(ctx context.Context, sessionID domain.SessionID, trace domain.SessionMemoryTrace) error
+	GetMemoryTrace(ctx context.Context, sessionID domain.SessionID) (domain.SessionMemoryTrace, error)
 }

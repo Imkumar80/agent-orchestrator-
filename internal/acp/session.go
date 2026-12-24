@@ -1,0 +1,209 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type PromptState string
+
+const (
+	PromptIdle    PromptState = "idle"
+	PromptPending PromptState = "pending"
+	// A caller timeout does not prove the remote turn stopped. Reconnection or
+	// explicit adapter reconciliation is required before another prompt.
+	PromptUnresolved PromptState = "unresolved"
+)
+
+type Session struct {
+	client            *Client
+	id                SessionID
+	cwd               string
+	initialization    InitializeResult
+	result            SessionResult
+	mu                sync.Mutex
+	state             PromptState
+	cancelRequested   bool
+	nextPermission    uint64
+	permissionCancels map[uint64]context.CancelFunc
+}
+
+type SessionInfo struct {
+	ID             SessionID
+	CWD            string
+	Initialization InitializeResult
+	State          PromptState
+}
+
+func (s *Session) Info() SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionInfo{ID: s.id, CWD: s.cwd, Initialization: cloneInitialization(s.initialization), State: s.state}
+}
+
+type configOption struct {
+	ID           string          `json:"id"`
+	Category     string          `json:"category"`
+	CurrentValue json.RawMessage `json:"currentValue"`
+	Options      []configValue   `json:"options"`
+}
+
+// configValue is either a selectable value or a group holding more of them.
+type configValue struct {
+	Value   string        `json:"value"`
+	Options []configValue `json:"options"`
+}
+
+func (o configOption) offers(value string) bool {
+	for _, item := range o.Options {
+		if item.Value == value {
+			return true
+		}
+		for _, nested := range item.Options {
+			if nested.Value == value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (o configOption) current() string {
+	var value string
+	_ = json.Unmarshal(o.CurrentValue, &value)
+	return value
+}
+
+// modelOption finds the model selector. The category is optional in ACP, so an
+// option whose ID is "model" is accepted when no category identifies one.
+func modelOption(raw json.RawMessage) (configOption, bool) {
+	var items []json.RawMessage
+	_ = json.Unmarshal(raw, &items)
+	var named *configOption
+	for _, item := range items {
+		var option configOption
+		if json.Unmarshal(item, &option) != nil {
+			continue // A future option type must not hide the model selector.
+		}
+		if option.Category == "model" {
+			return option, true
+		}
+		if option.ID == "model" && named == nil {
+			named = &option
+		}
+	}
+	if named == nil {
+		return configOption{}, false
+	}
+	return *named, true
+}
+
+// SetModel selects an advertised model before the first prompt. It fails rather
+// than letting the turn run on a different model than the caller asked for.
+func (s *Session) SetModel(ctx context.Context, model string) error {
+	option, ok := modelOption(s.result.ConfigOptions)
+	if !ok {
+		return fmt.Errorf("%w: agent offers no model selection", ErrModelUnavailable)
+	}
+	if !option.offers(model) {
+		return fmt.Errorf("%w: %q", ErrModelUnavailable, model)
+	}
+	if option.current() == model {
+		return nil
+	}
+	var raw json.RawMessage
+	if err := s.client.transport.Call(ctx, "session/set_config_option", map[string]string{"sessionId": string(s.id), "configId": option.ID, "value": model}, &raw); err != nil {
+		return err
+	}
+	var response struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return fmt.Errorf("%w: invalid configuration response", ErrProtocol)
+	}
+	if updated, ok := modelOption(response.ConfigOptions); !ok || updated.current() != model {
+		return fmt.Errorf("%w: agent did not switch to %q", ErrModelUnavailable, model)
+	}
+	return nil
+}
+
+func (s *Session) Cancel(ctx context.Context) error { return s.client.Cancel(ctx, s.id) }
+
+func (s *Session) Prompt(ctx context.Context, prompt []ContentBlock) (PromptResult, error) {
+	if ctx == nil {
+		return PromptResult{}, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return PromptResult{}, err
+	}
+	if len(prompt) == 0 {
+		return PromptResult{}, errors.New("ACP prompt content is required")
+	}
+	for _, block := range prompt {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(block, &fields) != nil || fields == nil {
+			return PromptResult{}, ErrProtocol
+		}
+		var kind string
+		if json.Unmarshal(fields["type"], &kind) != nil {
+			return PromptResult{}, ErrProtocol
+		}
+		switch kind {
+		case "text":
+			var text string
+			if fields["text"] == nil || string(fields["text"]) == "null" || json.Unmarshal(fields["text"], &text) != nil {
+				return PromptResult{}, ErrProtocol
+			}
+		case "resource_link":
+			for _, key := range []string{"uri", "name"} {
+				var v string
+				if json.Unmarshal(fields[key], &v) != nil || v == "" {
+					return PromptResult{}, ErrProtocol
+				}
+			}
+		default:
+			return PromptResult{}, fmt.Errorf("%w: outgoing content %q", ErrUnsupported, kind)
+		}
+	}
+	s.mu.Lock()
+	if s.state != PromptIdle {
+		s.mu.Unlock()
+		return PromptResult{}, ErrPromptActive
+	}
+	s.state = PromptPending
+	s.cancelRequested = false
+	s.mu.Unlock()
+	var raw json.RawMessage
+	err := s.client.transport.Call(ctx, "session/prompt", struct {
+		SessionID SessionID      `json:"sessionId"`
+		Prompt    []ContentBlock `json:"prompt"`
+	}{s.id, prompt}, &raw)
+	var rpcErr *RPCError
+	receivedResponse := err == nil || errors.As(err, &rpcErr)
+	result := PromptResult{Raw: raw}
+	if err == nil {
+		exact, decodeErr := projectObject(raw, []string{"stopReason", "usage", "_meta"}, "stopReason")
+		if decodeErr != nil || json.Unmarshal(exact, &result) != nil || result.StopReason == "" {
+			err = fmt.Errorf("%w: missing prompt stopReason", ErrProtocol)
+		}
+		result.Raw = raw
+	}
+	var deliveryErr error
+	if receivedResponse {
+		deliveryErr = s.client.transport.flushNotifications(ctx)
+		err = errors.Join(err, deliveryErr)
+	}
+	s.mu.Lock()
+	// RPC errors conclude this request; transport/context failures can leave an
+	// unknown remote turn. Do not allow a second foreground prompt in that case.
+	if deliveryErr == nil && (err == nil || rpcErr != nil) {
+		s.state = PromptIdle
+	} else {
+		s.state = PromptUnresolved
+	}
+	s.mu.Unlock()
+	return result, err
+}

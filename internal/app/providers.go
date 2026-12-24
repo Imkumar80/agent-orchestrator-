@@ -1,0 +1,34 @@
+package app
+
+import (
+	"fmt"
+	"time"
+
+	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
+	"github.com/Imkumar80/agent-orchestrator-/internal/config"
+	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
+	acpprovider "github.com/Imkumar80/agent-orchestrator-/internal/providers/acp"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/codex"
+)
+
+func configuredProvider(cfg config.Config, name domain.AgentProvider, publisher ports.EventPublisher) (ports.AgentProvider, error) {
+	c := cfg.ACPDefinition(name)
+	if c == nil && name == domain.ProviderCodex {
+		return codex.NewProvider(codex.Config{ExecutablePath: cfg.CodexExecutable, Publisher: publisher})
+	}
+	if c == nil {
+		return nil, fmt.Errorf("provider %q is enabled but no adapter is configured", name)
+	}
+	var durations [4]time.Duration
+	for i, value := range []string{c.StartupTimeout, c.ShutdownTimeout, c.DrainTimeout, c.EventTimeout} {
+		if value != "" {
+			parsed, err := time.ParseDuration(value)
+			if err != nil {
+				return nil, fmt.Errorf("invalid ACP timeout: %w", err)
+			}
+			durations[i] = parsed
+		}
+	}
+	return acpprovider.NewProvider(acpprovider.Config{Name: name, Executable: c.Executable, Args: c.Args, Directory: c.Directory, Environment: c.Environment, StartupTimeout: durations[0], ShutdownTimeout: durations[1], DrainTimeout: durations[2], EventTimeout: durations[3], Buffer: c.Buffer, AuthMethodID: c.AuthMethodID, LoadSessionID: protocol.SessionID(c.LoadSessionID), Model: c.Model, Publisher: publisher})
+}

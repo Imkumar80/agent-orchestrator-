@@ -236,6 +236,9 @@ func TestCancelRunningAndTerminalSession(t *testing.T) {
 	if !canceled.Accepted || canceled.AlreadyTerminal || canceled.Session.Status != domain.SessionInterrupted {
 		t.Fatalf("cancel response = %#v", canceled)
 	}
+	if !strings.Contains(response.Body.String(), `"provider_acknowledged":null`) || !strings.Contains(response.Body.String(), `"provider_acknowledgment_status":"unknown"`) {
+		t.Fatalf("cancel response must distinguish unset provider ack: %s", response.Body.String())
+	}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/done/cancel", nil))
 	if response.Code != http.StatusOK {

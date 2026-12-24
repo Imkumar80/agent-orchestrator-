@@ -13,6 +13,8 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
+	"github.com/Imkumar80/agent-orchestrator-/internal/workspace"
 )
 
 const (
@@ -66,6 +68,11 @@ type Dependencies struct {
 	ExecutionContext context.Context
 	Providers        ProviderCatalog
 	Memories         MemoryManager
+	Diagnostics      interface {
+		Report(context.Context, bool) readiness.Report
+		ModelVerified(domain.AgentProvider)
+	}
+	InspectWorkspace func(string) (workspace.Result, error)
 }
 
 // Server owns HTTP routing and timeouts but not application dependencies.
@@ -152,6 +159,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if ctx == nil {
 		return errors.New("HTTP shutdown context must not be nil")
+	}
+	// Long-lived streams cannot finish by waiting for provider completion:
+	// application session cleanup follows HTTP draining. Release only this
+	// server's subscriptions; accepted execution keeps its separate context.
+	if s.handler != nil {
+		s.handler.stopEventStreams()
 	}
 	err := s.httpServer.Shutdown(ctx)
 	if err != nil {

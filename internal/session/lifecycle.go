@@ -55,7 +55,7 @@ func (l *LifecycleManager) transitionLocked(ctx context.Context, current domain.
 	if update != nil {
 		update(&updated)
 	}
-	if err := updated.Transition(next, l.now().UTC()); err != nil {
+	if err := updated.Transition(next, orderedSessionTime(l.now(), current.UpdatedAt)); err != nil {
 		return current, err
 	}
 	if failure != nil {
@@ -68,4 +68,15 @@ func (l *LifecycleManager) transitionLocked(ctx context.Context, current domain.
 		return current, fmt.Errorf("persist session %q transition to %q: %w", current.ID, next, err)
 	}
 	return updated, nil
+}
+
+// SQLite timestamps have no monotonic component. A host/VM clock correction
+// must not reject an otherwise legal transition or move persisted time backwards.
+// Keep a zero clock invalid; equal timestamps are already permitted by the domain.
+func orderedSessionTime(now, previous time.Time) time.Time {
+	now = now.UTC()
+	if !now.IsZero() && now.Before(previous) {
+		return previous.UTC()
+	}
+	return now
 }

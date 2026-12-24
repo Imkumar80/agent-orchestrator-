@@ -1,15 +1,18 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 )
@@ -24,17 +27,56 @@ var _ ports.AgentProvider = (*mockAgentProvider)(nil)
 var _ ports.SessionRepository = (*memorySessionRepository)(nil)
 
 type memorySessionRepository struct {
-	mu          sync.RWMutex
-	sessions    map[domain.SessionID]domain.Session
-	createErr   error
-	updateErrAt map[int]error
-	updateCalls int
+	mu           sync.RWMutex
+	sessions     map[domain.SessionID]domain.Session
+	traces       map[domain.SessionID]domain.SessionMemoryTrace
+	createErr    error
+	updateErrAt  map[int]error
+	updateCalls  int
+	updateNotify chan domain.Session
 }
 
 func newMemorySessionRepository() *memorySessionRepository {
 	return &memorySessionRepository{
 		sessions:    make(map[domain.SessionID]domain.Session),
+		traces:      make(map[domain.SessionID]domain.SessionMemoryTrace),
 		updateErrAt: make(map[int]error),
+	}
+}
+
+func (r *memorySessionRepository) SaveMemoryTrace(_ context.Context, id domain.SessionID, trace domain.SessionMemoryTrace) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.sessions[id]; !ok {
+		return domain.ErrSessionNotFound
+	}
+	r.traces[id] = trace
+	return nil
+}
+
+func (r *memorySessionRepository) GetMemoryTrace(_ context.Context, id domain.SessionID) (domain.SessionMemoryTrace, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	trace, ok := r.traces[id]
+	if !ok {
+		return domain.SessionMemoryTrace{}, fmt.Errorf("trace not found")
+	}
+	return trace, nil
+}
+
+func waitForStatusUpdate(t *testing.T, updates <-chan domain.Session, want domain.SessionStatus) domain.Session {
+	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case got := <-updates:
+			if got.Status == want {
+				return got
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for persisted status %q", want)
+		}
 	}
 }
 
@@ -72,6 +114,12 @@ func (r *memorySessionRepository) Update(_ context.Context, session domain.Sessi
 		return fmt.Errorf("%w: %q", domain.ErrSessionNotFound, session.ID)
 	}
 	r.sessions[session.ID] = session
+	if r.updateNotify != nil {
+		select {
+		case r.updateNotify <- session:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -85,12 +133,15 @@ type mockAgentProvider struct {
 	closeErr         error
 	startEntered     chan struct{}
 	startRelease     <-chan struct{}
+	resumeEntered    chan struct{}
+	resumeRelease    <-chan struct{}
 	interruptEntered chan struct{}
 	interruptRelease <-chan struct{}
 	startCalls       int
 	interruptCalls   int
 	resumeCalls      int
 	closeCalls       int
+	lastCloseRef     ports.SessionRef
 }
 
 func (p *mockAgentProvider) Name() domain.AgentProvider {
@@ -157,21 +208,252 @@ func (p *mockAgentProvider) Interrupt(context.Context, ports.SessionRef) error {
 	return interruptErr
 }
 
-func (p *mockAgentProvider) Resume(_ context.Context, session ports.SessionRef) (ports.SessionRef, error) {
+func (p *mockAgentProvider) Resume(ctx context.Context, session ports.SessionRef) (ports.SessionRef, error) {
 	p.mu.Lock()
 	p.resumeCalls++
 	resumeErr := p.resumeErr
+	entered, release := p.resumeEntered, p.resumeRelease
 	p.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ports.SessionRef{}, ctx.Err()
+		}
+	}
 	if resumeErr != nil {
 		return ports.SessionRef{}, resumeErr
 	}
 	return session, nil
 }
 
-func (p *mockAgentProvider) Close(context.Context, ports.SessionRef) error {
+func TestCancelDuringBlockedStartWaitsForNativeReference(t *testing.T) {
+	repository := newMemorySessionRepository()
+	repository.updateNotify = make(chan domain.Session, 8)
+	manager, provider := newTestManager(t, repository, domain.AgentCapabilities{Interruption: true})
+	provider.startEntered = make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.startRelease = release
+	task := testTask(t)
+	created, err := manager.Create(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { _, e := manager.Start(context.Background(), created.ID, task); started <- e }()
+	<-provider.startEntered
+	cancelled := make(chan domain.Session, 1)
+	go func() { s, _ := manager.Interrupt(context.Background(), created.ID); cancelled <- s }()
+	waitForStatusUpdate(t, repository.updateNotify, domain.SessionCancelling)
+	close(release)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	got := <-cancelled
+	if got.Status != domain.SessionInterrupted || got.NativeProviderSessionID != "native-session-1" {
+		t.Fatalf("cancelled session=%+v", got)
+	}
+	starts, interrupts, _, _ := provider.counts()
+	if starts != 1 || interrupts != 1 {
+		t.Fatalf("starts=%d interrupts=%d", starts, interrupts)
+	}
+}
+
+func TestShutdownDuringBlockedStartClosesLateExecution(t *testing.T) {
+	repository := newMemorySessionRepository()
+	repository.updateNotify = make(chan domain.Session, 8)
+	manager, provider := newTestManager(t, repository, domain.AgentCapabilities{Interruption: true})
+	provider.startEntered = make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.startRelease = release
+	task := testTask(t)
+	s, err := manager.Create(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { _, e := manager.Start(context.Background(), s.ID, task); started <- e }()
+	<-provider.startEntered
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close(context.Background(), s.ID) }()
+	waitForStatusUpdate(t, repository.updateNotify, domain.SessionCancelling)
+	close(release)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	got, _ := manager.Get(context.Background(), s.ID)
+	if got.Status != domain.SessionInterrupted || got.NativeProviderSessionID != "native-session-1" {
+		t.Fatalf("session=%+v", got)
+	}
+	_, _, _, closes := provider.counts()
+	if closes != 1 {
+		t.Fatalf("close calls=%d", closes)
+	}
+}
+
+func TestCloseUsesPersistedNativeReferenceAfterStartReservationReleased(t *testing.T) {
+	manager, provider := newTestManager(t, newMemorySessionRepository(), domain.AgentCapabilities{Interruption: true})
+	s, err := manager.CreateAndStart(context.Background(), testTask(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	provider.mu.Lock()
+	ref := provider.lastCloseRef
+	provider.mu.Unlock()
+	if ref.SessionID != s.ID || ref.NativeProviderSessionID != "native-session-1" {
+		t.Fatalf("Close ref = %+v", ref)
+	}
+}
+
+func TestCloseFailureAfterBlockedStartupPreservesCancellingIntent(t *testing.T) {
+	repository := newMemorySessionRepository()
+	repository.updateNotify = make(chan domain.Session, 8)
+	manager, provider := newTestManager(t, repository, domain.AgentCapabilities{Interruption: true})
+	provider.startEntered = make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.startRelease = release
+	provider.closeErr = errInterrupt
+	task := testTask(t)
+	created, err := manager.Create(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { _, e := manager.Start(context.Background(), created.ID, task); started <- e }()
+	<-provider.startEntered
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close(context.Background(), created.ID) }()
+	waitForStatusUpdate(t, repository.updateNotify, domain.SessionCancelling)
+	close(release)
+	startErr := <-started
+	if startErr == nil {
+		t.Fatal("late Start should report failed shutdown close")
+	}
+	closeErr := <-closed
+	if closeErr == nil {
+		t.Fatal("Close() should report provider failure")
+	}
+	got, err := manager.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.SessionCancelling || got.NativeProviderSessionID != "native-session-1" {
+		t.Fatalf("session=%+v; ambiguous close should remain cancelling with its reference", got)
+	}
+}
+
+func TestCloseWaitsForAsynchronousExecutionOutcome(t *testing.T) {
+	repository := newMemorySessionRepository()
+	repository.updateNotify = make(chan domain.Session, 8)
+	provider := &waitAwareProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex, capabilities: domain.AgentCapabilities{Interruption: true}}, results: make(chan error, 1)}
+	registry := providers.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(repository, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := manager.CreateAndStart(context.Background(), testTask(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close(context.Background(), s.ID) }()
+	waitForStatusUpdate(t, repository.updateNotify, domain.SessionCancelling)
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before waiter outcome: %v", err)
+	default:
+	}
+	provider.results <- nil
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	got, _ := manager.Get(context.Background(), s.ID)
+	if got.Status != domain.SessionCompleted {
+		t.Fatalf("status=%s", got.Status)
+	}
+}
+
+func TestDuplicateStartRejectedWhileFirstStartReserved(t *testing.T) {
+	manager, provider := newTestManager(t, newMemorySessionRepository(), domain.AgentCapabilities{})
+	provider.startEntered = make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.startRelease = release
+	task := testTask(t)
+	s, err := manager.Create(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() { _, e := manager.Start(context.Background(), s.ID, task); first <- e }()
+	<-provider.startEntered
+	if _, err := manager.Start(context.Background(), s.ID, task); !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("duplicate Start error=%v", err)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _, _ := provider.counts()
+	if starts != 1 {
+		t.Fatalf("starts=%d", starts)
+	}
+}
+
+func TestCancelDuringBlockedResumeWaitsForResumeResult(t *testing.T) {
+	repository := newMemorySessionRepository()
+	repository.updateNotify = make(chan domain.Session, 8)
+	manager, provider := newTestManager(t, repository, domain.AgentCapabilities{Interruption: true, Resume: true})
+	task := testTask(t)
+	s, err := manager.CreateAndStart(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manager.lifecycle.Transition(context.Background(), s.ID, domain.SessionWaitingForInput, nil); err != nil {
+		t.Fatal(err)
+	}
+	provider.resumeEntered = make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.resumeRelease = release
+	resumed := make(chan error, 1)
+	go func() { _, e := manager.Resume(context.Background(), s.ID); resumed <- e }()
+	<-provider.resumeEntered
+	cancelled := make(chan domain.Session, 1)
+	go func() { v, _ := manager.Interrupt(context.Background(), s.ID); cancelled <- v }()
+	waitForStatusUpdate(t, repository.updateNotify, domain.SessionCancelling)
+	close(release)
+	if err := <-resumed; err != nil {
+		t.Fatal(err)
+	}
+	got := <-cancelled
+	if got.Status != domain.SessionInterrupted {
+		t.Fatalf("status=%s", got.Status)
+	}
+	_, interrupts, resumes, _ := provider.counts()
+	if interrupts != 1 || resumes != 1 {
+		t.Fatalf("interrupts=%d resumes=%d", interrupts, resumes)
+	}
+}
+
+func (p *mockAgentProvider) Close(_ context.Context, ref ports.SessionRef) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closeCalls++
+	p.lastCloseRef = ref
 	return p.closeErr
 }
 
@@ -241,6 +523,66 @@ type waitAwareProvider struct {
 	results chan error
 }
 
+type multiWaitProvider struct {
+	*mockAgentProvider
+	mu       sync.Mutex
+	outcomes map[domain.SessionID]chan error
+}
+
+func (p *multiWaitProvider) Start(ctx context.Context, req ports.StartRequest) (ports.SessionRef, error) {
+	p.mu.Lock()
+	p.outcomes[req.SessionID] = make(chan error, 1)
+	p.mu.Unlock()
+	return p.mockAgentProvider.Start(ctx, req)
+}
+func (p *multiWaitProvider) Wait(ctx context.Context, ref ports.SessionRef) error {
+	p.mu.Lock()
+	ch := p.outcomes[ref.SessionID]
+	p.mu.Unlock()
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type terminalFailRepository struct {
+	*memorySessionRepository
+	muFail sync.RWMutex
+	fail   bool
+}
+
+func (r *terminalFailRepository) Update(ctx context.Context, s domain.Session) error {
+	r.muFail.RLock()
+	fail := r.fail
+	r.muFail.RUnlock()
+	if fail && s.Status.Terminal() {
+		return errRepoUpdate
+	}
+	return r.memorySessionRepository.Update(ctx, s)
+}
+func (r *terminalFailRepository) setFail(fail bool) {
+	r.muFail.Lock()
+	r.fail = fail
+	r.muFail.Unlock()
+}
+
+type asyncInterruptProvider struct {
+	*waitAwareProvider
+	requests   int
+	requestErr error
+	requested  chan struct{}
+}
+
+func (p *asyncInterruptProvider) RequestInterrupt(context.Context, ports.SessionRef) error {
+	p.requests++
+	if p.requested != nil {
+		close(p.requested)
+	}
+	return p.requestErr
+}
+
 func (p *waitAwareProvider) Wait(ctx context.Context, _ ports.SessionRef) error {
 	select {
 	case err := <-p.results:
@@ -271,7 +613,7 @@ func TestOptionalExecutionWaiterPersistsTerminalState(t *testing.T) {
 		wantError string
 	}{
 		{name: "normal completion", want: domain.SessionCompleted},
-		{name: "cancellation", result: context.Canceled, want: domain.SessionInterrupted},
+		{name: "unattributed cancellation", result: context.Canceled, want: domain.SessionFailed, wantError: "provider_execution_failed"},
 		{name: "process failure", result: errors.New("exit code 9"), want: domain.SessionFailed, wantError: "provider_execution_failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -436,6 +778,200 @@ func TestInterruptRunningSession(t *testing.T) {
 	}
 }
 
+func TestAsyncInterruptWaitsForAuthoritativeExecutionOutcome(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		result error
+		want   domain.SessionStatus
+	}{
+		{name: "user cancellation", result: context.Canceled, want: domain.SessionInterrupted},
+		{name: "normal completion wins", want: domain.SessionCompleted},
+		{name: "provider failure wins", result: errors.New("provider failed"), want: domain.SessionFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repository := newMemorySessionRepository()
+			waiter := &waitAwareProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex, capabilities: domain.AgentCapabilities{Interruption: true}}, results: make(chan error, 1)}
+			provider := &asyncInterruptProvider{waitAwareProvider: waiter, requested: make(chan struct{})}
+			registry := providers.NewRegistry()
+			if err := registry.Register(provider); err != nil {
+				t.Fatal(err)
+			}
+			manager, err := NewManager(repository, registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started, err := manager.CreateAndStart(context.Background(), testTask(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan domain.Session, 1)
+			go func() { got, _ := manager.Interrupt(context.Background(), started.ID); result <- got }()
+			<-provider.requested
+			current, err := manager.Get(context.Background(), started.ID)
+			if err != nil || current.Status != domain.SessionCancelling {
+				t.Fatalf("status after acknowledgement = %s, %v", current.Status, err)
+			}
+			if provider.requests != 1 {
+				t.Fatalf("request count = %d, want 1", provider.requests)
+			}
+			waiter.results <- test.result
+			select {
+			case got := <-result:
+				if got.Status != test.want {
+					t.Fatalf("final status = %s, want %s", got.Status, test.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("interrupt did not reconcile waiter outcome")
+			}
+		})
+	}
+}
+
+func TestRepeatedAsyncInterruptIsIdempotent(t *testing.T) {
+	repository := newMemorySessionRepository()
+	waiter := &waitAwareProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex, capabilities: domain.AgentCapabilities{Interruption: true}}, results: make(chan error, 1)}
+	provider := &asyncInterruptProvider{waitAwareProvider: waiter, requested: make(chan struct{})}
+	registry := providers.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(repository, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := manager.CreateAndStart(context.Background(), testTask(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan struct{})
+	go func() { _, _ = manager.Interrupt(context.Background(), started.ID); close(firstDone) }()
+	<-provider.requested
+	repeated, err := manager.Interrupt(context.Background(), started.ID)
+	if err != nil || repeated.Status != domain.SessionCancelling {
+		t.Fatalf("repeated interrupt = %s, %v", repeated.Status, err)
+	}
+	if provider.requests != 1 {
+		t.Fatalf("request count = %d, want 1", provider.requests)
+	}
+	waiter.results <- context.Canceled
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first interrupt did not finish")
+	}
+}
+
+type logNotificationWriter struct{ entries chan []byte }
+
+func (w logNotificationWriter) Write(data []byte) (int, error) {
+	w.entries <- append([]byte(nil), data...)
+	return len(data), nil
+}
+
+func TestAsyncOutcomePersistenceFailureIsLogged(t *testing.T) {
+	repository := newMemorySessionRepository()
+	provider := &waitAwareProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex, capabilities: domain.AgentCapabilities{Interruption: true}}, results: make(chan error, 1)}
+	registry := providers.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	logs := logNotificationWriter{entries: make(chan []byte, 8)}
+	manager, err := NewManagerWithLogger(repository, registry, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := manager.CreateAndStart(context.Background(), testTask(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository.mu.Lock()
+	repository.updateErrAt[3] = errRepoUpdate
+	repository.updateErrAt[4] = errRepoUpdate
+	repository.updateErrAt[5] = errRepoUpdate
+	repository.mu.Unlock()
+	provider.results <- nil
+	select {
+	case entry := <-logs.entries:
+		if !bytes.Contains(entry, []byte(string(started.ID))) || !bytes.Contains(entry, []byte(errRepoUpdate.Error())) {
+			t.Fatalf("async persistence error was not logged: %s", entry)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("async persistence error was not logged")
+	}
+	repository.mu.Lock()
+	delete(repository.updateErrAt, 3)
+	delete(repository.updateErrAt, 4)
+	delete(repository.updateErrAt, 5)
+	repository.mu.Unlock()
+	got, err := manager.Get(context.Background(), started.ID)
+	if err != nil || got.Status != domain.SessionCompleted {
+		t.Fatalf("reconciled outcome=%+v err=%v", got, err)
+	}
+}
+
+func TestMultipleRetainedOutcomesReconcileAfterPersistenceRecovers(t *testing.T) {
+	repository := &terminalFailRepository{memorySessionRepository: newMemorySessionRepository()}
+	provider := &multiWaitProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex, capabilities: domain.AgentCapabilities{}}, outcomes: make(map[domain.SessionID]chan error)}
+	registry := providers.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(repository, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := make([]domain.Session, 3)
+	observations := make([]*executionObservation, 3)
+	for i := range sessions {
+		task := testTask(t)
+		task.ID = domain.TaskID(fmt.Sprintf("task-%d", i))
+		started, err := manager.CreateAndStart(context.Background(), task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions[i] = started
+		manager.observeMu.Lock()
+		observations[i] = manager.observed[started.ID]
+		manager.observeMu.Unlock()
+		if observations[i] == nil {
+			t.Fatalf("session %s has no waiter observation", started.ID)
+		}
+	}
+	repository.setFail(true)
+	for _, s := range sessions {
+		provider.mu.Lock()
+		ch := provider.outcomes[s.ID]
+		provider.mu.Unlock()
+		ch <- nil
+	}
+	for _, observation := range observations {
+		select {
+		case <-observation.done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("observer did not finish bounded retries")
+		}
+	}
+	manager.observeMu.Lock()
+	retained := len(manager.observed)
+	manager.observeMu.Unlock()
+	if retained != len(sessions) {
+		t.Fatalf("retained outcomes=%d, want %d", retained, len(sessions))
+	}
+	repository.setFail(false)
+	for _, s := range sessions {
+		got, err := manager.Get(context.Background(), s.ID)
+		if err != nil || got.Status != domain.SessionCompleted {
+			t.Fatalf("reconciled %s: session=%+v err=%v", s.ID, got, err)
+		}
+	}
+	manager.observeMu.Lock()
+	remaining := len(manager.observed)
+	manager.observeMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("retained outcomes after successful persistence=%d, want 0", remaining)
+	}
+}
+
 func TestInterruptProviderFailureLeavesSessionRunning(t *testing.T) {
 	manager, provider := newTestManager(t, newMemorySessionRepository(), domain.AgentCapabilities{Interruption: true})
 	session, err := manager.CreateAndStart(context.Background(), testTask(t))
@@ -549,34 +1085,24 @@ func TestCloseReleasesProviderAndInterruptsActiveSession(t *testing.T) {
 	}
 }
 
-func TestConcurrentStartIsSerializedPerSession(t *testing.T) {
-	repository := newMemorySessionRepository()
-	manager, provider := newTestManager(t, repository, domain.AgentCapabilities{})
-	provider.startEntered = make(chan struct{}, 1)
-	startRelease := make(chan struct{})
-	provider.startRelease = startRelease
+func TestConcurrentStartOfRunningSessionDoesNotRestartProvider(t *testing.T) {
+	manager, provider := newTestManager(t, newMemorySessionRepository(), domain.AgentCapabilities{})
 	task := testTask(t)
-	session, err := manager.Create(context.Background(), task)
+	session, err := manager.CreateAndStart(context.Background(), task)
 	if err != nil {
-		t.Fatalf("Create() error = %v", err)
+		t.Fatal(err)
 	}
-
 	type result struct {
 		session domain.Session
 		err     error
 	}
 	results := make(chan result, 2)
-	go func() {
-		got, err := manager.Start(context.Background(), session.ID, task)
-		results <- result{session: got, err: err}
-	}()
-	<-provider.startEntered
-	go func() {
-		got, err := manager.Start(context.Background(), session.ID, task)
-		results <- result{session: got, err: err}
-	}()
-	close(startRelease)
-
+	for i := 0; i < 2; i++ {
+		go func() {
+			got, err := manager.Start(context.Background(), session.ID, task)
+			results <- result{session: got, err: err}
+		}()
+	}
 	for i := 0; i < 2; i++ {
 		got := <-results
 		if got.err != nil {
@@ -591,7 +1117,6 @@ func TestConcurrentStartIsSerializedPerSession(t *testing.T) {
 		t.Fatalf("provider start calls = %d, want 1", starts)
 	}
 }
-
 func TestConcurrentInterruptIsSerializedPerSession(t *testing.T) {
 	manager, provider := newTestManager(t, newMemorySessionRepository(), domain.AgentCapabilities{Interruption: true})
 	session, err := manager.CreateAndStart(context.Background(), testTask(t))
@@ -677,5 +1202,92 @@ func TestCloseFailureDoesNotMarkSessionInterrupted(t *testing.T) {
 	}
 	if stored.Status != domain.SessionRunning {
 		t.Fatalf("status = %q, want running after close failure", stored.Status)
+	}
+}
+
+type usageProvider struct {
+	*waitAwareProvider
+	usage domain.TokenUsage
+}
+
+func (p *usageProvider) Usage(ports.SessionRef) (domain.TokenUsage, bool) { return p.usage, true }
+
+func TestReportedUsageIsPersistedEvenWhenFirstWritesFail(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failFirst=%v", failFirst), func(t *testing.T) {
+			repository := &terminalFailRepository{memorySessionRepository: newMemorySessionRepository()}
+			want := domain.TokenUsage{InputTokens: 100, CachedInputTokens: 60, OutputTokens: 20}
+			provider := &usageProvider{waitAwareProvider: &waitAwareProvider{mockAgentProvider: &mockAgentProvider{name: domain.ProviderCodex}, results: make(chan error, 1)}, usage: want}
+			registry := providers.NewRegistry()
+			if err := registry.Register(provider); err != nil {
+				t.Fatal(err)
+			}
+			manager, err := NewManager(repository, registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started, err := manager.CreateAndStart(context.Background(), testTask(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.observeMu.Lock()
+			observation := manager.observed[started.ID]
+			manager.observeMu.Unlock()
+			repository.setFail(failFirst)
+			// A failed run still spent tokens, so its usage must be kept too.
+			provider.results <- errors.New("exit code 1")
+			select {
+			case <-observation.done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("outcome was not observed")
+			}
+			repository.setFail(false)
+			got, err := manager.Get(context.Background(), started.ID)
+			if err != nil || got.Status != domain.SessionFailed || got.Usage == nil || *got.Usage != want {
+				t.Fatalf("session = %+v, usage = %+v, err = %v", got, got.Usage, err)
+			}
+		})
+	}
+}
+
+func TestStartWithMemoryRecordsSuppliedRecords(t *testing.T) {
+	record := memory.Result{Memory: domain.Memory{ID: "m1", Content: "use tabs"}, Score: 7, Reasons: []string{"match"}}
+	for _, test := range []struct {
+		name       string
+		result     memory.TaskContext
+		wantStatus string
+		wantItems  int
+	}{
+		{name: "supplied", result: memory.TaskContext{Results: []memory.Result{record}, Text: "use tabs", MaxBytes: 100}, wantStatus: "supplied", wantItems: 1},
+		{name: "no matches", result: memory.TaskContext{MaxBytes: 100}, wantStatus: "no_matches"},
+		{name: "over budget", result: memory.TaskContext{MaxBytes: 1, Truncated: true}, wantStatus: "over_budget"},
+		{name: "memory disabled", result: memory.TaskContext{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repository := newMemorySessionRepository()
+			registry := providers.NewRegistry()
+			if err := registry.Register(&mockAgentProvider{name: domain.ProviderCodex}); err != nil {
+				t.Fatal(err)
+			}
+			manager, err := NewManager(repository, registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := testTask(t)
+			created, err := manager.Create(context.Background(), task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.StartWithMemory(context.Background(), created.ID, task, test.result); err != nil {
+				t.Fatal(err)
+			}
+			trace, saved := repository.traces[created.ID]
+			if saved != (test.wantStatus != "") {
+				t.Fatalf("trace saved = %v: %+v", saved, trace)
+			}
+			if trace.Status != test.wantStatus || len(trace.Items) != test.wantItems || trace.SuppliedToAdapter != (test.wantItems > 0) {
+				t.Fatalf("trace = %+v", trace)
+			}
+		})
 	}
 }

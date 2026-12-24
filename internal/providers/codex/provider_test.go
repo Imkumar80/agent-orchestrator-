@@ -13,12 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	providercatalog "github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/session"
 )
 
 func TestCodexFakeCLI(t *testing.T) {
@@ -78,6 +80,8 @@ func TestCodexFakeCLI(t *testing.T) {
 		time.Sleep(30 * time.Second)
 	case "nonzero":
 		os.Exit(7)
+	case "usage":
+		fmt.Fprintln(os.Stdout, `{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":1000,"cache_write_input_tokens":50,"output_tokens":80,"reasoning_output_tokens":30}}`)
 	case "spawn-child":
 		child := exec.Command(os.Args[0], "-test.run=^TestCodexFakeChildProcess$")
 		child.Env = append(os.Environ(), "CODEX_FAKE_CHILD_PROCESS=1")
@@ -89,6 +93,28 @@ func TestCodexFakeCLI(t *testing.T) {
 			os.Exit(98)
 		}
 		_ = child.Wait()
+	case "spawn-child-exit-root":
+		child := exec.Command(os.Args[0], "-test.run=^TestCodexFakeChildProcess$")
+		child.Env = append(os.Environ(), "CODEX_FAKE_CHILD_PROCESS=1")
+		child.Stdout, child.Stderr, child.Stdin = os.Stdout, os.Stderr, os.Stdin
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "start fake child:", err)
+			os.Exit(98)
+		}
+		if _, err := waitForFile(os.Getenv("CODEX_FAKE_CHILD_MARKER_FILE"), 5*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, "wait for fake child readiness:", err)
+			os.Exit(99)
+		}
+		if releasePath := os.Getenv("CODEX_FAKE_ROOT_RELEASE_FILE"); releasePath != "" {
+			if _, err := waitForFile(releasePath, 5*time.Second); err != nil {
+				fmt.Fprintln(os.Stderr, "wait for fake root release:", err)
+				os.Exit(97)
+			}
+		}
+		if code, err := strconv.Atoi(os.Getenv("CODEX_FAKE_ROOT_EXIT_CODE")); err == nil && code != 0 {
+			os.Exit(code)
+		}
+		os.Exit(0)
 	case "protocol-edge":
 		fmt.Fprintln(os.Stdout, "not-json")
 		fmt.Fprintln(os.Stdout, `{"type":"future.event","data":"opaque"}`)
@@ -118,6 +144,16 @@ func TestCodexFakeChildProcess(t *testing.T) {
 	}
 	if err := os.WriteFile(os.Getenv("CODEX_FAKE_CHILD_MARKER_FILE"), data, 0o600); err != nil {
 		t.Fatalf("write fake child marker: %v", err)
+	}
+	if stopPath := os.Getenv("CODEX_FAKE_CHILD_STOP_FILE"); stopPath != "" {
+		for {
+			if _, err := os.Stat(stopPath); err == nil {
+				return
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("inspect fake child stop gate: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	for {
 		time.Sleep(time.Hour)
@@ -187,39 +223,113 @@ func newFakeProvider(t *testing.T, config Config) *Provider {
 	if err != nil {
 		t.Fatalf("NewProvider() error = %v", err)
 	}
-	provider.processTreeConfigurator = configureFakeProcessTree
-	provider.command = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
-		fakeArgs := []string{"-test.run=^TestCodexFakeCLI$", "--"}
-		fakeArgs = append(fakeArgs, args...)
-		return exec.CommandContext(ctx, os.Args[0], fakeArgs...)
-	}
+	provider.runtime = helperProcessRuntime{base: testProcessRuntime{}}
 	return provider
 }
 
-func configureFakeProcessTree(cmd *exec.Cmd) {
+type helperProcessRuntime struct {
+	base     processRuntime
+	startErr error
+}
+
+func (r helperProcessRuntime) Start(spec processSpec) (runningProcess, error) {
+	if r.startErr != nil {
+		return nil, r.startErr
+	}
+	spec.Args = append([]string{"-test.run=^TestCodexFakeCLI$", "--"}, spec.Args...)
+	return r.base.Start(spec)
+}
+
+type testProcessRuntime struct{}
+
+func (testProcessRuntime) Start(spec processSpec) (runningProcess, error) {
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		_ = stdoutReader.Close()
+		_ = stdoutWriter.Close()
+		return nil, err
+	}
+	cmd := exec.CommandContext(spec.Context, spec.Executable, spec.Args...)
+	cmd.Dir, cmd.Env, cmd.Stdin = spec.Directory, spec.Environment, spec.Stdin
+	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
-		if cmd.ProcessState != nil {
+		if cmd.Process == nil || cmd.ProcessState != nil {
 			return os.ErrProcessDone
 		}
 		return cmd.Process.Kill()
 	}
+	if err := cmd.Start(); err != nil {
+		_ = stdoutReader.Close()
+		_ = stdoutWriter.Close()
+		_ = stderrReader.Close()
+		_ = stderrWriter.Close()
+		return nil, err
+	}
+	_ = stdoutWriter.Close()
+	_ = stderrWriter.Close()
+	process := &testRunningProcess{cmd: cmd, stdout: stdoutReader, stderr: stderrReader, rootExit: make(chan processExitResult, 1), rootDone: make(chan struct{})}
+	go func() {
+		waitErr := cmd.Wait()
+		result := processExitResult{Succeeded: cmd.ProcessState != nil && cmd.ProcessState.Success(), Err: waitErr}
+		if cmd.ProcessState != nil {
+			result.ExitCode, result.HasExitCode = cmd.ProcessState.ExitCode(), true
+		}
+		close(process.rootDone)
+		process.rootExit <- result
+		close(process.rootExit)
+	}()
+	return process, nil
 }
 
-func TestProcessCancellationErrorsAreRecorded(t *testing.T) {
-	want := errors.New("descendant termination failed")
-	cmd := &exec.Cmd{Cancel: func() error { return want }}
-	var got error
-	reportProcessCancelErrors(cmd, func(err error) { got = err })
-	if err := cmd.Cancel(); !errors.Is(err, want) {
-		t.Fatalf("Cancel() error = %v, want wrapped cleanup error", err)
+type testRunningProcess struct {
+	cmd       *exec.Cmd
+	stdout    *os.File
+	stderr    *os.File
+	rootExit  chan processExitResult
+	rootDone  chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+	requested atomic.Bool
+}
+
+func (p *testRunningProcess) Stdout() io.ReadCloser              { return p.stdout }
+func (p *testRunningProcess) Stderr() io.ReadCloser              { return p.stderr }
+func (p *testRunningProcess) RootExit() <-chan processExitResult { return p.rootExit }
+func (p *testRunningProcess) TerminateTree() error {
+	select {
+	case <-p.rootDone:
+		return os.ErrProcessDone
+	default:
 	}
-	if !errors.Is(got, want) {
-		t.Fatalf("reported cleanup error = %v, want %v", got, want)
+	err := p.cmd.Cancel()
+	if err != nil {
+		select {
+		case <-p.rootDone:
+			return os.ErrProcessDone
+		default:
+		}
 	}
+	if err == nil {
+		p.requested.Store(true)
+	}
+	return err
+}
+func (p *testRunningProcess) WaitForTreeCleanup(ctx context.Context) processCleanupResult {
+	select {
+	case <-p.rootDone:
+		return processCleanupResult{TerminationRequested: p.requested.Load(), Confirmed: true, Authoritative: true}
+	case <-ctx.Done():
+		return processCleanupResult{TerminationRequested: p.requested.Load(), Authoritative: true, Err: ctx.Err()}
+	}
+}
+func (p *testRunningProcess) Close() error {
+	p.closeOnce.Do(func() { p.closeErr = errors.Join(p.stdout.Close(), p.stderr.Close()) })
+	return p.closeErr
 }
 
 func taskFor(t *testing.T, id string) domain.Task {
@@ -438,20 +548,16 @@ func TestStartRejectsInvalidWorkingDirectory(t *testing.T) {
 }
 
 func TestStartupFailureReleasesReservedSession(t *testing.T) {
-	t.Setenv("CODEX_FAKE_MODE", "success")
+	t.Setenv("CODEX_FAKE_MODE", "wait")
 	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
-	provider.command = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, filepath.Join(t.TempDir(), "missing-executable.exe"))
-	}
+	missing := filepath.Join(t.TempDir(), "missing-executable.exe")
+	provider.runtime = helperProcessRuntime{base: testProcessRuntime{}, startErr: &os.PathError{Op: "fork/exec", Path: missing, Err: os.ErrNotExist}}
 	task := taskFor(t, "retry-after-startup-failure")
 	request := ports.StartRequest{SessionID: "retry-after-startup-failure", Task: task}
 	if _, err := provider.Start(context.Background(), request); err == nil {
 		t.Fatal("Start() error = nil, want process startup error")
 	}
-	provider.command = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
-		fakeArgs := []string{"-test.run=^TestCodexFakeCLI$", "--"}
-		return exec.CommandContext(ctx, os.Args[0], append(fakeArgs, args...)...)
-	}
+	provider.runtime = helperProcessRuntime{base: testProcessRuntime{}}
 	ref, err := provider.Start(context.Background(), request)
 	if err != nil {
 		t.Fatalf("Start() retry error = %v", err)
@@ -464,9 +570,7 @@ func TestStartupFailureReleasesReservedSession(t *testing.T) {
 func TestStartupDiagnosticProcessCreationFailure(t *testing.T) {
 	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
 	missingPath := filepath.Join(t.TempDir(), "private", "missing-codex.exe")
-	provider.command = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, missingPath)
-	}
+	provider.runtime = helperProcessRuntime{base: testProcessRuntime{}, startErr: &os.PathError{Op: "fork/exec", Path: missingPath, Err: os.ErrNotExist}}
 
 	task := taskFor(t, "process-creation-failure")
 	_, err := provider.Start(context.Background(), ports.StartRequest{SessionID: "process-creation-failure", Task: task})
@@ -695,6 +799,464 @@ func TestInterruptCancelsAndReapsProcess(t *testing.T) {
 	}
 }
 
+func TestSuccessfulProcessExitWinsInterruptAndCloseRaces(t *testing.T) {
+	t.Run("exit before interrupt", func(t *testing.T) {
+		provider, ref, run, outcomes, waitEntered, cancelRequested := newControlledRun(t, "exit-before-interrupt", true)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		outcomes <- processWaitResult{succeeded: true}
+		<-run.done
+		if err := provider.Interrupt(context.Background(), ref); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("Interrupt() after completion error = %v, want ErrSessionClosed", err)
+		}
+		if err := provider.Wait(context.Background(), ref); err != nil {
+			t.Fatalf("Wait() error = %v, want successful completion", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessComplete {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessComplete)
+		}
+		if wasRequested(cancelRequested) {
+			t.Fatal("cancellation was requested after completion")
+		}
+		if err := provider.Close(context.Background(), ref); err != nil {
+			t.Fatalf("Close() after completion error = %v", err)
+		}
+	})
+
+	t.Run("interrupt races with successful exit", func(t *testing.T) {
+		provider, ref, _, outcomes, waitEntered, cancelRequested := newControlledRun(t, "interrupt-race-success", true)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		interruptResult := make(chan error, 1)
+		go func() { interruptResult <- provider.Interrupt(context.Background(), ref) }()
+		<-cancelRequested
+		outcomes <- processWaitResult{succeeded: true}
+		if err := <-interruptResult; err != nil {
+			t.Fatalf("Interrupt() error = %v, want completion to win", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessComplete {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessComplete)
+		}
+	})
+
+	t.Run("close races with successful exit", func(t *testing.T) {
+		provider, ref, _, outcomes, waitEntered, cancelRequested := newControlledRun(t, "close-race-success", true)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		closeResult := make(chan error, 1)
+		go func() { closeResult <- provider.Close(context.Background(), ref) }()
+		<-cancelRequested
+		outcomes <- processWaitResult{succeeded: true}
+		if err := <-closeResult; err != nil {
+			t.Fatalf("Close() error = %v, want successful completion", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessComplete {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessComplete)
+		}
+	})
+
+	t.Run("successful exit remains complete when cancellation cleanup fails", func(t *testing.T) {
+		provider, ref, run, outcomes, waitEntered, cancelRequested := newControlledRun(t, "exit-success-cleanup-error", false)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		cleanupFailure := errors.New("process cleanup denied")
+		interruptResult := make(chan error, 1)
+		go func() { interruptResult <- provider.Interrupt(context.Background(), ref) }()
+		<-cancelRequested
+		run.mu.Lock()
+		run.cancelErr = cleanupFailure
+		run.mu.Unlock()
+		outcomes <- processWaitResult{succeeded: true, err: cleanupFailure}
+		if err := <-interruptResult; !errors.Is(err, cleanupFailure) {
+			t.Fatalf("Interrupt() error = %v, want cleanup failure preserved", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessComplete {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessComplete)
+		}
+		if err := provider.Wait(context.Background(), ref); err != nil {
+			t.Fatalf("Wait() error = %v, want successful process outcome", err)
+		}
+	})
+}
+
+func TestProcessCancellationOutcomeRequiresConfirmedTermination(t *testing.T) {
+	t.Run("confirmed cancellation interrupts", func(t *testing.T) {
+		provider, ref, _, outcomes, waitEntered, cancelRequested := newControlledRun(t, "confirmed-cancellation", true)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		interruptResult := make(chan error, 1)
+		go func() { interruptResult <- provider.Interrupt(context.Background(), ref) }()
+		<-cancelRequested
+		outcomes <- processWaitResult{succeeded: false, err: &ProcessError{ExitCode: 137, Cause: errors.New("terminated")}}
+		if err := <-interruptResult; err != nil {
+			t.Fatalf("Interrupt() error = %v, want confirmed interruption", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessStopped {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessStopped)
+		}
+		if err := provider.Wait(context.Background(), ref); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Wait() error = %v, want context.Canceled for interrupted execution", err)
+		}
+	})
+
+	t.Run("unconfirmed exit remains failure", func(t *testing.T) {
+		provider, ref, _, outcomes, waitEntered, cancelRequested := newControlledRun(t, "unconfirmed-cancellation", false)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		interruptResult := make(chan error, 1)
+		go func() { interruptResult <- provider.Interrupt(context.Background(), ref) }()
+		<-cancelRequested
+		outcomes <- processWaitResult{succeeded: false, err: &ProcessError{ExitCode: 9, Cause: errors.New("unexpected exit")}}
+		if err := <-interruptResult; !errors.Is(err, ErrProcessFailed) {
+			t.Fatalf("Interrupt() error = %v, want ErrProcessFailed", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessFailed {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessFailed)
+		}
+	})
+
+	t.Run("execution error remains failure during confirmed cancellation", func(t *testing.T) {
+		provider, ref, _, outcomes, waitEntered, cancelRequested := newControlledRun(t, "unexpected-error-during-cancellation", true)
+		stream, err := provider.Subscribe(context.Background(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-waitEntered
+		interruptResult := make(chan error, 1)
+		go func() { interruptResult <- provider.Interrupt(context.Background(), ref) }()
+		<-cancelRequested
+		outcomes <- processWaitResult{
+			succeeded:    false,
+			err:          &ProcessError{ExitCode: 10, Cause: errors.New("process failure")},
+			executionErr: errors.New("Codex output reader failed"),
+		}
+		if err := <-interruptResult; !errors.Is(err, ErrProcessFailed) {
+			t.Fatalf("Interrupt() error = %v, want ErrProcessFailed", err)
+		}
+		if got := terminalEventType(t, stream); got != EventProcessFailed {
+			t.Fatalf("terminal event = %q, want %q", got, EventProcessFailed)
+		}
+	})
+}
+
+func TestReaderEOFDoesNotImplyRootExit(t *testing.T) {
+	for _, streamName := range []string{"stdout", "stderr"} {
+		t.Run(streamName, func(t *testing.T) {
+			provider, _, run, outcomes, waitEntered, _ := newControlledRun(t, "early-eof-"+streamName, true)
+			<-waitEntered
+			controlled := run.process.(*controlledRunningProcess)
+			if err := controlled.closeOutputWriter(streamName); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-run.readerResults:
+				if got.Stream != streamName || got.Err != nil {
+					t.Fatalf("reader result = %+v, want clean %s EOF", got, streamName)
+				}
+				run.readerResults <- got
+			case <-time.After(time.Second):
+				t.Fatalf("%s reader did not observe EOF", streamName)
+			}
+			select {
+			case <-run.done:
+				t.Fatal("session finished on stream EOF before root exit")
+			default:
+			}
+			outcomes <- processWaitResult{succeeded: true}
+			select {
+			case <-run.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("session did not finish after root exit")
+			}
+			if err := provider.Wait(context.Background(), run.ref); err != nil {
+				t.Fatalf("Wait() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestReaderErrorRequestsTerminationWhileRootAndOtherReaderRemainOpen(t *testing.T) {
+	provider, ref, run, outcomes, waitEntered, cancelIntent := newControlledRun(t, "reader-error-open-stream", true)
+	stream, err := provider.Subscribe(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-waitEntered
+	controlled := run.process.(*controlledRunningProcess)
+	if err := controlled.stdoutReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelIntent:
+	case <-time.After(time.Second):
+		t.Fatal("stdout reader error did not request process termination")
+	}
+	select {
+	case <-run.done:
+		t.Fatal("reader error finalized before the root process exited")
+	default:
+	}
+	outcomes <- processWaitResult{succeeded: false, err: &ProcessError{ExitCode: 7, Cause: errors.New("controlled root failure")}}
+	select {
+	case <-run.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader error and root exit did not finalize")
+	}
+	var terminals int
+	for event := range stream {
+		if event.Terminal {
+			terminals++
+			if event.Type != EventProcessFailed {
+				t.Fatalf("terminal event = %q, want failed after reader error", event.Type)
+			}
+		}
+	}
+	if terminals != 1 {
+		t.Fatalf("terminal event count = %d, want exactly one", terminals)
+	}
+	if err := provider.Close(context.Background(), ref); err == nil {
+		t.Fatal("Close() error = nil, want reader/process failure")
+	}
+}
+
+type interruptWaitingContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *interruptWaitingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+func TestConcurrentInterruptsEmitOneTerminalEvent(t *testing.T) {
+	provider, ref, run, outcomes, waitEntered, cancelIntent := newControlledRun(t, "single-terminal", true)
+	stream, err := provider.Subscribe(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-waitEntered
+	interruptDone := make(chan error, 2)
+	first := &interruptWaitingContext{Context: context.Background(), entered: make(chan struct{})}
+	second := &interruptWaitingContext{Context: context.Background(), entered: make(chan struct{})}
+	go func() { interruptDone <- provider.Interrupt(first, ref) }()
+	go func() { interruptDone <- provider.Interrupt(second, ref) }()
+	select {
+	case <-cancelIntent:
+	case <-time.After(time.Second):
+		t.Fatal("concurrent lifecycle operations did not register cancellation intent")
+	}
+	for _, ctx := range []*interruptWaitingContext{first, second} {
+		select {
+		case <-ctx.entered:
+		case <-time.After(time.Second):
+			t.Fatal("interrupt caller did not enter completion wait")
+		}
+	}
+	outcomes <- processWaitResult{succeeded: true}
+	for i := 0; i < 2; i++ {
+		if err := <-interruptDone; err != nil {
+			t.Fatalf("Interrupt() error = %v", err)
+		}
+	}
+	var terminalCount int
+	for event := range stream {
+		if event.Terminal {
+			terminalCount++
+			if event.Type != EventProcessComplete {
+				t.Fatalf("terminal event = %q, want completion to win cancellation race", event.Type)
+			}
+		}
+	}
+	run.mu.Lock()
+	finished := run.finished
+	run.mu.Unlock()
+	if !finished {
+		t.Fatal("run was not finalized")
+	}
+	if terminalCount != 1 {
+		t.Fatalf("terminal event count = %d, want exactly one", terminalCount)
+	}
+	if err := provider.Close(context.Background(), ref); err != nil {
+		t.Fatalf("Close() after interrupts error = %v", err)
+	}
+}
+
+func TestRepeatedInterruptAndCloseDoNotChangeCompletedOutcome(t *testing.T) {
+	provider, ref, run, outcomes, waitEntered, _ := newControlledRun(t, "repeated-after-completion", false)
+	stream, err := provider.Subscribe(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-waitEntered
+	outcomes <- processWaitResult{succeeded: true}
+	<-run.done
+	if err := provider.Interrupt(context.Background(), ref); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("first Interrupt() error = %v, want ErrSessionClosed", err)
+	}
+	if err := provider.Interrupt(context.Background(), ref); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("repeated Interrupt() error = %v, want ErrSessionClosed", err)
+	}
+	if err := provider.Close(context.Background(), ref); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if err := provider.Close(context.Background(), ref); !errors.Is(err, ErrUnknownSession) {
+		t.Fatalf("repeated Close() error = %v, want ErrUnknownSession", err)
+	}
+	if got := terminalEventType(t, stream); got != EventProcessComplete {
+		t.Fatalf("terminal event after repeated lifecycle calls = %q, want %q", got, EventProcessComplete)
+	}
+}
+
+type processWaitResult struct {
+	succeeded    bool
+	err          error
+	executionErr error
+}
+
+type controlledRunningProcess struct {
+	stdoutReader, stderrReader *io.PipeReader
+	stdoutWriter, stderrWriter *io.PipeWriter
+	rootExit                   chan processExitResult
+	rootDone                   chan struct{}
+	closeWriters               sync.Once
+	closeReaders               sync.Once
+	terminateOnce              sync.Once
+	mu                         sync.Mutex
+	termErr                    error
+	requested                  bool
+	confirm                    bool
+}
+
+func (p *controlledRunningProcess) Stdout() io.ReadCloser              { return p.stdoutReader }
+func (p *controlledRunningProcess) Stderr() io.ReadCloser              { return p.stderrReader }
+func (p *controlledRunningProcess) RootExit() <-chan processExitResult { return p.rootExit }
+func (p *controlledRunningProcess) TerminateTree() error {
+	select {
+	case <-p.rootDone:
+		return os.ErrProcessDone
+	default:
+	}
+	p.terminateOnce.Do(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.confirm && p.termErr == nil {
+			p.requested = true
+		}
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.termErr
+}
+func (p *controlledRunningProcess) WaitForTreeCleanup(context.Context) processCleanupResult {
+	p.closeWriters.Do(func() {
+		_ = p.stdoutWriter.Close()
+		_ = p.stderrWriter.Close()
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return processCleanupResult{TerminationRequested: p.requested, Confirmed: true, Authoritative: true}
+}
+func (p *controlledRunningProcess) closeOutputWriter(stream string) error {
+	if stream == "stdout" {
+		return p.stdoutWriter.Close()
+	}
+	return p.stderrWriter.Close()
+}
+func (p *controlledRunningProcess) Close() error {
+	var err error
+	p.closeReaders.Do(func() { err = errors.Join(p.stdoutReader.Close(), p.stderrReader.Close()) })
+	return err
+}
+
+func newControlledRun(t *testing.T, id string, confirmCancellation bool) (*Provider, ports.SessionRef, *processRun, chan processWaitResult, chan struct{}, chan struct{}) {
+	t.Helper()
+	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
+	ref := ports.SessionRef{SessionID: domain.SessionID(id), NativeProviderSessionID: "controlled-native"}
+	outcomes := make(chan processWaitResult, 1)
+	waitEntered := make(chan struct{})
+	cancelIntent := make(chan struct{})
+	stdoutReader, stdoutWriter := io.Pipe()
+	stderrReader, stderrWriter := io.Pipe()
+	controlled := &controlledRunningProcess{
+		stdoutReader: stdoutReader, stderrReader: stderrReader, stdoutWriter: stdoutWriter, stderrWriter: stderrWriter,
+		rootExit: make(chan processExitResult, 1), rootDone: make(chan struct{}), confirm: confirmCancellation,
+	}
+	if !confirmCancellation {
+		controlled.termErr = errors.New("tree termination was not confirmed")
+	}
+	run := &processRun{
+		ref: ref, process: controlled, done: make(chan struct{}), started: make(chan struct{}),
+		cancelIntent: cancelIntent, readerResults: make(chan readerResult, 2), cancelContext: func() {},
+		subs: make(map[uint64]chan domain.AgentEvent),
+	}
+	go provider.readOutput(run, controlled.Stdout(), "stdout")
+	go provider.readOutput(run, controlled.Stderr(), "stderr")
+	provider.mu.Lock()
+	provider.runs[ref.SessionID] = run
+	provider.mu.Unlock()
+	go func() {
+		close(waitEntered)
+		result := <-outcomes
+		if result.executionErr != nil {
+			run.mu.Lock()
+			run.resultErr = result.executionErr
+			run.mu.Unlock()
+		}
+		exit := processExitResult{Succeeded: result.succeeded, Err: result.err}
+		if result.err != nil {
+			var processErr *ProcessError
+			if errors.As(result.err, &processErr) {
+				exit.ExitCode, exit.HasExitCode = processErr.ExitCode, true
+			}
+		}
+		close(controlled.rootDone)
+		controlled.rootExit <- exit
+		close(controlled.rootExit)
+	}()
+	go provider.finish(run)
+	return provider, ref, run, outcomes, waitEntered, cancelIntent
+}
+
+func terminalEventType(t *testing.T, events <-chan domain.AgentEvent) domain.AgentEventType {
+	t.Helper()
+	for event := range events {
+		if event.Terminal {
+			return event.Type
+		}
+	}
+	t.Fatal("event stream closed without a terminal event")
+	return ""
+}
+
+func wasRequested(requested <-chan struct{}) bool {
+	select {
+	case <-requested:
+		return true
+	default:
+		return false
+	}
+}
+
 func TestWindowsInterruptTerminatesDescendantProcess(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows process-tree termination")
@@ -716,7 +1278,7 @@ func TestWindowsInterruptTerminatesDescendantProcess(t *testing.T) {
 	t.Setenv("CODEX_FAKE_CHILD_MARKER_FILE", markerPath)
 	t.Setenv("CODEX_FAKE_CHILD_NONCE", nonce)
 	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
-	provider.processTreeConfigurator = configureProcessTree
+	provider.runtime = helperProcessRuntime{base: newProcessRuntime()}
 	ref := startFake(t, provider, "interrupt-process-tree")
 	providerClosed := false
 	var childIdentity *windowsProcessIdentity
@@ -1040,7 +1602,7 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	t.Setenv("CODEX_FAKE_MODE", "wait")
 	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
 	capabilities := provider.Capabilities()
-	if !capabilities.Streaming || !capabilities.Interruption || capabilities.Resume || capabilities.ToolEvents || capabilities.InteractiveExecution {
+	if !capabilities.Streaming || !capabilities.Interruption || !capabilities.MemoryContext || capabilities.Resume || capabilities.ToolEvents || capabilities.InteractiveExecution {
 		t.Fatalf("capabilities = %#v", capabilities)
 	}
 	ref := startFake(t, provider, "unsupported")
@@ -1052,6 +1614,79 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	}
 	if err := provider.Close(context.Background(), ref); err != nil {
 		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+type cancellationOutcomeRepository struct {
+	mu    sync.Mutex
+	items map[domain.SessionID]domain.Session
+}
+
+func (r *cancellationOutcomeRepository) SaveMemoryTrace(context.Context, domain.SessionID, domain.SessionMemoryTrace) error {
+	return nil
+}
+func (r *cancellationOutcomeRepository) GetMemoryTrace(context.Context, domain.SessionID) (domain.SessionMemoryTrace, error) {
+	return domain.SessionMemoryTrace{}, errors.New("memory trace not found")
+}
+func (r *cancellationOutcomeRepository) Create(_ context.Context, s domain.Session) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.items[s.ID] = s
+	return nil
+}
+func (r *cancellationOutcomeRepository) Get(_ context.Context, id domain.SessionID) (domain.Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.items[id]
+	if !ok {
+		return s, domain.ErrSessionNotFound
+	}
+	return s, nil
+}
+func (r *cancellationOutcomeRepository) Update(_ context.Context, s domain.Session) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.items[s.ID] = s
+	return nil
+}
+
+func TestConfirmedCodexInterruptionPersistsInterruptedSession(t *testing.T) {
+	t.Setenv("CODEX_FAKE_MODE", "wait")
+	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
+	registry := providercatalog.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	repository := &cancellationOutcomeRepository{items: make(map[domain.SessionID]domain.Session)}
+	manager, err := session.NewManager(repository, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, err := manager.CreateAndStart(ctx, taskFor(t, "cancellation-outcome"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := ports.SessionRef{SessionID: started.ID, NativeProviderSessionID: started.NativeProviderSessionID}
+	defer func() {
+		if err := provider.Close(context.Background(), ref); err != nil {
+			t.Error(err)
+		}
+	}()
+	stopped, err := manager.Interrupt(ctx, started.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Status != domain.SessionInterrupted || stopped.Error == nil || stopped.Error.Code != "user_cancelled" {
+		t.Fatalf("cancelled session=%+v", stopped)
+	}
+	if err := provider.Wait(ctx, ref); !errors.Is(err, context.Canceled) {
+		t.Fatalf("execution outcome=%v", err)
+	}
+	persisted, err := manager.Get(ctx, started.ID)
+	if err != nil || persisted.Status != domain.SessionInterrupted {
+		t.Fatalf("persisted=%+v err=%v", persisted, err)
 	}
 }
 
@@ -1067,5 +1702,32 @@ func TestProviderRegistersWithRuntimeRegistry(t *testing.T) {
 	}
 	if resolved != provider {
 		t.Fatal("registry returned a different provider instance")
+	}
+}
+
+func TestUsageReportsCompletedTurnTokens(t *testing.T) {
+	for _, test := range []struct {
+		mode  string
+		want  domain.TokenUsage
+		found bool
+	}{
+		{mode: "usage", want: domain.TokenUsage{InputTokens: 1200, CachedInputTokens: 1000, CacheWriteInputTokens: 50, OutputTokens: 80, ReasoningOutputTokens: 30}, found: true},
+		{mode: "", found: false},
+	} {
+		t.Run("mode="+test.mode, func(t *testing.T) {
+			t.Setenv("CODEX_FAKE_MODE", test.mode)
+			provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
+			ref, err := provider.Start(context.Background(), ports.StartRequest{SessionID: "usage-session", Task: domain.Task{ID: "usage-task", Description: "count", Provider: ProviderName, WorkingDirectory: t.TempDir(), CreatedAt: time.Now().UTC()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.Wait(context.Background(), ref); err != nil {
+				t.Fatal(err)
+			}
+			got, found := provider.Usage(ref)
+			if found != test.found || got != test.want {
+				t.Fatalf("Usage() = %+v, %v; want %+v, %v", got, found, test.want, test.found)
+			}
+		})
 	}
 }

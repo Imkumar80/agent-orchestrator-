@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 )
 
@@ -27,8 +28,15 @@ type ContextualSessionStarter interface {
 	CreateAndStartWithContext(ctx context.Context, task domain.Task, memoryContext string) (domain.Session, error)
 }
 
+type TraceableSessionStarter interface {
+	CreateAndStartWithMemory(ctx context.Context, task domain.Task, result memory.TaskContext) (domain.Session, error)
+}
+
 type TaskMemoryContext interface {
 	BuildTaskContext(ctx context.Context, task domain.Task) (string, error)
+}
+type StructuredTaskMemoryContext interface {
+	BuildTaskContextResult(ctx context.Context, task domain.Task) (memory.TaskContext, error)
 }
 
 // Coordinator validates a request and proposal, then delegates execution.
@@ -96,6 +104,21 @@ func (c *Coordinator) Execute(ctx context.Context, task domain.Task) (domain.Ses
 	var created domain.Session
 	var err error
 	if c.memory != nil {
+		if structured, ok := c.memory.(StructuredTaskMemoryContext); ok {
+			result, retrievalErr := structured.BuildTaskContextResult(ctx, task)
+			if retrievalErr != nil { return domain.Session{}, fmt.Errorf("retrieve task memory context: %w", retrievalErr) }
+			if starter, ok := c.sessions.(TraceableSessionStarter); ok {
+				created, err = starter.CreateAndStartWithMemory(ctx, task, result)
+			} else if result.Text != "" {
+				starter, ok := c.sessions.(ContextualSessionStarter)
+				if !ok { return domain.Session{}, errors.New("session starter cannot forward memory context") }
+				created, err = starter.CreateAndStartWithContext(ctx, task, result.Text)
+			} else {
+				created, err = c.sessions.CreateAndStart(ctx, task)
+			}
+			if err != nil { return created, fmt.Errorf("create and start session for task %q: %w", task.ID, err) }
+			return created, nil
+		}
 		memoryContext, contextErr := c.memory.BuildTaskContext(ctx, task)
 		if contextErr != nil {
 			return domain.Session{}, fmt.Errorf("retrieve task memory context: %w", contextErr)

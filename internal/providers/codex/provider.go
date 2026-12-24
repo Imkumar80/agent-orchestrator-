@@ -18,6 +18,7 @@ import (
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
+	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 )
 
 const (
@@ -28,9 +29,10 @@ const (
 	EventProcessFailed   domain.AgentEventType = "process.failed"
 	EventProcessStopped  domain.AgentEventType = "process.interrupted"
 
-	defaultEventBuffer  = 32
-	maxOutputLine       = 1024 * 1024
-	defaultStartTimeout = 30 * time.Second
+	defaultEventBuffer    = 32
+	maxOutputLine         = 1024 * 1024
+	defaultStartTimeout   = 30 * time.Second
+	processCleanupTimeout = 2 * time.Second
 )
 
 var (
@@ -57,33 +59,47 @@ type Config struct {
 
 // Provider runs one non-interactive Codex CLI execution per orchestrator session.
 type Provider struct {
-	config                  Config
-	command                 func(context.Context, string, ...string) *exec.Cmd
-	commandArgs             []string
-	processTreeConfigurator func(*exec.Cmd)
-	mu                      sync.RWMutex
-	runs                    map[domain.SessionID]*processRun
+	config      Config
+	runtime     processRuntime
+	commandArgs []string
+	mu          sync.RWMutex
+	runs        map[domain.SessionID]*processRun
 }
 
 type processRun struct {
 	ref                ports.SessionRef
-	cmd                *exec.Cmd
-	cancel             context.CancelFunc
+	process            runningProcess
+	cancelContext      context.CancelFunc
+	stopParentContext  func() bool
 	done               chan struct{}
 	started            chan struct{}
 	startOnce          sync.Once
+	cancelOnce         sync.Once
+	cancelIntent       chan struct{}
 	mu                 sync.Mutex
 	finished           bool
 	stopping           bool
+	cancelConfirmed    bool
+	cancelErr          error
+	cleanupErr         error
+	cleanupResult      processCleanupResult
+	rootExit           processExitResult
+	hasRootExit        bool
 	resultErr          error
 	publishErr         error
+	readerErr          error
+	truncating         bool
+	readerResults      chan readerResult
 	threadID           string
+	usage              *domain.TokenUsage
 	initialEventStatus string
 	lastEvent          time.Time
 	events             []domain.AgentEvent
 	subs               map[uint64]chan domain.AgentEvent
 	nextSub            uint64
 }
+
+type readerResult = process.ReaderResult
 
 // ProcessError records a non-zero Codex process exit while preserving errors.Is.
 type ProcessError struct {
@@ -128,13 +144,10 @@ func NewProvider(config Config) (*Provider, error) {
 		config.StartupTimeout = defaultStartTimeout
 	}
 	return &Provider{
-		config:                  config,
-		commandArgs:             commandArgs,
-		processTreeConfigurator: configureProcessTree,
-		command: func(ctx context.Context, executable string, args ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, executable, args...)
-		},
-		runs: make(map[domain.SessionID]*processRun),
+		config:      config,
+		runtime:     newProcessRuntime(),
+		commandArgs: commandArgs,
+		runs:        make(map[domain.SessionID]*processRun),
 	}, nil
 }
 
@@ -210,7 +223,7 @@ func isExecutable(info os.FileInfo) bool {
 func (p *Provider) Name() domain.AgentProvider { return ProviderName }
 
 func (p *Provider) Capabilities() domain.AgentCapabilities {
-	return domain.AgentCapabilities{Streaming: true, Interruption: true}
+	return domain.AgentCapabilities{Streaming: true, Interruption: true, MemoryContext: true}
 }
 
 // executionPrompt keeps the user's task authoritative and labels retrieved
@@ -268,8 +281,8 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 	ref := ports.SessionRef{SessionID: request.SessionID, NativeProviderSessionID: nativeID}
 	runCtx, cancel := context.WithCancel(ctx)
 	run := &processRun{
-		ref: ref, cancel: cancel, done: make(chan struct{}), started: make(chan struct{}),
-		subs: make(map[uint64]chan domain.AgentEvent),
+		ref: ref, cancelContext: cancel, done: make(chan struct{}), started: make(chan struct{}), cancelIntent: make(chan struct{}),
+		readerResults: make(chan readerResult, 2), subs: make(map[uint64]chan domain.AgentEvent),
 	}
 	p.mu.Lock()
 	if _, exists := p.runs[request.SessionID]; exists {
@@ -293,44 +306,25 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		args = append(args, "--model", p.config.Model)
 	}
 	args = append(args, "-")
-	cmd := p.command(runCtx, p.config.ExecutablePath, args...)
-	cmd.Dir = request.Task.WorkingDirectory
-	cmd.Stdin = strings.NewReader(executionPrompt(request.Task.Description, request.MemoryContext))
-	configureTree := p.processTreeConfigurator
-	if configureTree == nil {
-		configureTree = configureProcessTree
+	runtime := p.runtime
+	if runtime == nil {
+		runtime = newProcessRuntime()
 	}
-	configureTree(cmd)
-	reportProcessCancelErrors(cmd, func(cancelErr error) {
-		p.addRunError(run, fmt.Errorf("cancel Codex process tree: %w", cancelErr))
+	process, err := runtime.Start(processSpec{
+		Context: runCtx, Executable: p.config.ExecutablePath, Args: args,
+		Directory: request.Task.WorkingDirectory,
+		Stdin:     strings.NewReader(executionPrompt(request.Task.Description, request.MemoryContext)),
 	})
-	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		rollback()
-		cause := fmt.Errorf("create Codex stdout pipe: %w", err)
-		return ports.SessionRef{}, startupDiagnostic("stdout_pipe", "stdout_pipe_setup_failed", false, false, nil, safeOSErrorSummary(err), cause)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		rollback()
-		cause := fmt.Errorf("create Codex stderr pipe: %w", err)
-		return ports.SessionRef{}, startupDiagnostic("stderr_pipe", "stderr_pipe_setup_failed", false, false, nil, safeOSErrorSummary(err), cause)
-	}
-	if err := cmd.Start(); err != nil {
 		rollback()
 		cause := fmt.Errorf("start Codex CLI: %w", err)
 		return ports.SessionRef{}, startupDiagnostic("process_start", "process_creation_failed", false, false, nil, safeOSErrorSummary(err), cause)
 	}
-	run.cmd = cmd
-
-	var readers sync.WaitGroup
-	readers.Add(2)
-	go func() { defer readers.Done(); p.readOutput(run, stdout, "stdout") }()
-	go func() { defer readers.Done(); p.readOutput(run, stderr, "stderr") }()
-	go func() {
-		readers.Wait()
-		p.finish(run)
-	}()
+	run.process = process
+	run.stopParentContext = context.AfterFunc(ctx, run.requestCancellation)
+	go p.readOutput(run, process.Stdout(), "stdout")
+	go p.readOutput(run, process.Stderr(), "stderr")
+	go p.finish(run)
 	timer := time.NewTimer(p.config.StartupTimeout)
 	defer timer.Stop()
 	select {
@@ -349,7 +343,11 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		}
 		run.mu.Lock()
 		resultErr = run.resultErr
-		exitCode := processExitCode(run.cmd)
+		var exitCode *int
+		if run.hasRootExit && run.rootExit.HasExitCode {
+			code := run.rootExit.ExitCode
+			exitCode = &code
+		}
 		initialEventStatus := run.initialEventStatus
 		run.mu.Unlock()
 		if resultErr == nil && exitCode != nil && *exitCode != 0 {
@@ -371,23 +369,23 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		run.mu.Lock()
 		threadStarted := run.threadID != ""
 		run.mu.Unlock()
-		cancel()
+		run.requestCancellation()
 		cleanupErr := waitForRun(context.Background(), run)
 		p.removeRun(request.SessionID, run)
 		cause := errors.Join(
 			fmt.Errorf("Codex session startup timed out after %s", p.config.StartupTimeout),
 			wrapCleanupError("clean up Codex process after startup timeout", cleanupErr),
 		)
-		return ports.SessionRef{}, startupDiagnostic("await_thread_started", "startup_timeout", true, threadStarted, processExitCode(run.cmd), "", cause)
+		return ports.SessionRef{}, startupDiagnostic("await_thread_started", "startup_timeout", true, threadStarted, rootExitCode(run), "", cause)
 	case <-ctx.Done():
 		run.mu.Lock()
 		threadStarted := run.threadID != ""
 		run.mu.Unlock()
-		cancel()
+		run.requestCancellation()
 		cleanupErr := waitForRun(context.Background(), run)
 		p.removeRun(request.SessionID, run)
 		cause := errors.Join(ctx.Err(), wrapCleanupError("clean up Codex process after startup cancellation", cleanupErr))
-		return ports.SessionRef{}, startupDiagnostic("await_thread_started", "startup_cancelled", true, threadStarted, processExitCode(run.cmd), "", cause)
+		return ports.SessionRef{}, startupDiagnostic("await_thread_started", "startup_cancelled", true, threadStarted, rootExitCode(run), "", cause)
 	}
 }
 
@@ -398,11 +396,13 @@ func startupDiagnostic(stage, category string, processCreated, threadStarted boo
 	}
 }
 
-func processExitCode(cmd *exec.Cmd) *int {
-	if cmd == nil || cmd.ProcessState == nil {
+func rootExitCode(run *processRun) *int {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if !run.hasRootExit || !run.rootExit.HasExitCode {
 		return nil
 	}
-	code := cmd.ProcessState.ExitCode()
+	code := run.rootExit.ExitCode
 	return &code
 }
 
@@ -427,21 +427,9 @@ func wrapCleanupError(message string, err error) error {
 	return fmt.Errorf("%s: %w", message, err)
 }
 
-func reportProcessCancelErrors(cmd *exec.Cmd, report func(error)) {
-	processCancel := cmd.Cancel
-	if processCancel == nil {
-		return
-	}
-	cmd.Cancel = func() error {
-		cancelErr := processCancel()
-		if cancelErr != nil && !errors.Is(cancelErr, os.ErrProcessDone) && report != nil {
-			report(cancelErr)
-		}
-		return cancelErr
-	}
-}
-
 func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) {
+	var readErr error
+	defer func() { run.readerResults <- readerResult{Stream: stream, Err: readErr} }()
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), maxOutputLine)
 	for scanner.Scan() {
@@ -449,6 +437,7 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 		var value any
 		if stream == "stdout" {
 			p.observeProtocolStart(run, line)
+			observeUsage(run, line)
 		}
 		if stream == "stdout" && json.Valid(line) {
 			value = json.RawMessage(line)
@@ -463,8 +452,14 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 		p.emit(run, EventOutput, payload)
 	}
 	if err := scanner.Err(); err != nil {
-		p.addRunError(run, fmt.Errorf("read Codex %s: %w", stream, err))
-		run.cancel()
+		run.mu.Lock()
+		truncating := run.truncating
+		run.mu.Unlock()
+		if !truncating {
+			readErr = fmt.Errorf("read Codex %s: %w", stream, err)
+			p.addRunError(run, readErr)
+			run.requestCancellation()
+		}
 	}
 }
 
@@ -497,41 +492,115 @@ func (p *Provider) observeProtocolStart(run *processRun, line []byte) {
 	run.startOnce.Do(func() { close(run.started) })
 }
 
-func (p *Provider) finish(run *processRun) {
-	err := run.cmd.Wait()
+// observeUsage records the totals from turn.completed. One codex exec process
+// runs one turn, so the latest report is the total for the session.
+func observeUsage(run *processRun, line []byte) {
+	var event struct {
+		Type  string             `json:"type"`
+		Usage *domain.TokenUsage `json:"usage"`
+	}
+	if json.Unmarshal(line, &event) != nil || event.Type != "turn.completed" || event.Usage == nil {
+		return
+	}
 	run.mu.Lock()
-	stopping := run.stopping
-	readErr := run.resultErr
+	run.usage = event.Usage
+	run.mu.Unlock()
+}
+
+// Usage returns the tokens Codex reported for the session's turn.
+func (p *Provider) Usage(ref ports.SessionRef) (domain.TokenUsage, bool) {
+	run, err := p.getRun(ref)
+	if err != nil {
+		return domain.TokenUsage{}, false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.usage == nil {
+		return domain.TokenUsage{}, false
+	}
+	return *run.usage, true
+}
+
+func (p *Provider) finish(run *processRun) {
+	rootResult, ok := <-run.process.RootExit()
+	if !ok {
+		rootResult.Err = errors.New("Codex root process exit result was not delivered")
+	}
+	run.mu.Lock()
+	run.rootExit = rootResult
+	run.hasRootExit = true
 	run.mu.Unlock()
 	run.startOnce.Do(func() { close(run.started) })
 
+	// Reconcile descendants after every root exit. Unix can observe whether
+	// its process group remains, but that is not authoritative proof that every
+	// descendant has exited. Windows confirms the owned Job Object's active
+	// process count separately from requesting termination.
+	terminateErr := run.process.TerminateTree()
+	if errors.Is(terminateErr, ErrTreeCleanupUnconfirmed) || errors.Is(terminateErr, os.ErrProcessDone) {
+		terminateErr = nil
+	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), processCleanupTimeout)
+	cleanup := run.process.WaitForTreeCleanup(cleanupCtx)
+	cleanupCancel()
+	cleanup.Err = errors.Join(terminateErr, cleanup.Err)
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), processCleanupTimeout)
+	drain := process.Drain(drainCtx, run.readerResults, run.process.Close, func() { run.mu.Lock(); run.truncating = true; run.mu.Unlock() }, processCleanupTimeout)
+	drainCancel()
+	cleanup.OutputTruncated = drain.OutputTruncated
+	cleanup.Err = errors.Join(cleanup.Err, drain.Err)
+	run.mu.Lock()
+	run.readerErr = errors.Join(run.readerErr, drain.ReaderErrors)
+	run.mu.Unlock()
+	if err := run.process.Close(); err != nil {
+		cleanup.Err = errors.Join(cleanup.Err, fmt.Errorf("close Codex process resources: %w", err))
+	}
+	run.mu.Lock()
+	stopping := run.stopping
+	cancelErr := run.cancelErr
+	cleanup.Err = errors.Join(cleanup.Err, cancelErr)
+	run.cleanupResult = cleanup
+	run.cleanupErr = cleanup.Err
+	executionErr := run.resultErr
+	run.cancelConfirmed = stopping && cleanup.TerminationRequested && !rootResult.Succeeded && cancellationExitError(rootResult.Err)
+	if cleanup.Scope == "windows_job" {
+		// A Job termination request alone is not confirmation. Preserve a root
+		// failure that exited with a different code while cancellation raced it.
+		run.cancelConfirmed = run.cancelConfirmed && cleanup.Authoritative && cleanup.Confirmed && rootResult.HasExitCode && uint32(rootResult.ExitCode) == 0xc000013a
+	}
+	cancelConfirmed := run.cancelConfirmed
+	run.mu.Unlock()
+
 	var eventType domain.AgentEventType
 	var payload []byte
+	var outcomeErr error
 	switch {
-	case stopping || (errors.Is(err, context.Canceled) && readErr == nil):
-		eventType = EventProcessStopped
-		payload, _ = json.Marshal(map[string]string{"status": "interrupted"})
-		if stopping {
-			err = nil
-		}
-	case err == nil && readErr == nil:
+	case rootResult.Succeeded && executionErr == nil && expectedCancellationWaitError(rootResult.Err, cancelErr):
 		eventType = EventProcessComplete
 		payload, _ = json.Marshal(map[string]string{"status": "completed", "native_session_id": run.ref.NativeProviderSessionID})
+	case stopping && cancelConfirmed && executionErr == nil:
+		eventType = EventProcessStopped
+		// Wait distinguishes confirmed interruption from successful execution.
+		// Blocking Interrupt and Close normalize this signal for their callers.
+		outcomeErr = context.Canceled
+		payload, _ = json.Marshal(map[string]string{"status": "interrupted"})
 	default:
 		eventType = EventProcessFailed
-		if err == nil || errors.Is(err, context.Canceled) {
-			err = readErr
+		outcomeErr = errors.Join(rootResult.Err, executionErr)
+		if outcomeErr == nil {
+			outcomeErr = errors.New("Codex process exited unsuccessfully")
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			err = &ProcessError{ExitCode: exitErr.ExitCode(), Cause: exitErr}
+		if !rootResult.Succeeded && rootResult.HasExitCode && rootResult.ExitCode != 0 {
+			outcomeErr = errors.Join(&ProcessError{ExitCode: rootResult.ExitCode, Cause: rootResult.Err}, executionErr)
 		}
-		payload, _ = json.Marshal(map[string]string{"status": "failed", "error": err.Error()})
+		payload, _ = json.Marshal(map[string]string{"status": "failed", "error": outcomeErr.Error()})
 	}
+	payload = addCleanupDetails(payload, cleanup)
 	p.emit(run, eventType, payload)
 
 	run.mu.Lock()
-	run.resultErr = errors.Join(run.resultErr, err)
+	run.resultErr = outcomeErr
 	if run.publishErr != nil {
 		run.resultErr = errors.Join(run.resultErr, fmt.Errorf("publish Codex events: %w", run.publishErr))
 	}
@@ -542,13 +611,99 @@ func (p *Provider) finish(run *processRun) {
 	}
 	close(run.done)
 	run.mu.Unlock()
-	cancelSafely(run.cancel)
+	if run.stopParentContext != nil {
+		run.stopParentContext()
+	}
+	run.cancelContext()
 }
 
-func cancelSafely(cancel context.CancelFunc) {
-	if cancel != nil {
-		cancel()
+func addCleanupDetails(payload []byte, cleanup processCleanupResult) []byte {
+	var value map[string]any
+	if err := json.Unmarshal(payload, &value); err != nil {
+		return payload
 	}
+	value["cleanup"] = map[string]any{
+		"termination_requested": cleanup.TerminationRequested,
+		"confirmed":             cleanup.Confirmed,
+		"authoritative":         cleanup.Authoritative,
+		"scope":                 cleanup.Scope,
+		"output_truncated":      cleanup.OutputTruncated,
+	}
+	if cleanup.Err != nil {
+		value["cleanup_error"] = cleanup.Err.Error()
+	}
+	updated, err := json.Marshal(value)
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
+func expectedCancellationWaitError(waitErr, cancelErr error) bool {
+	return waitErr == nil || errors.Is(waitErr, context.Canceled) ||
+		(cancelErr != nil && errorContains(waitErr, cancelErr))
+}
+
+func cancellationExitError(waitErr error) bool {
+	var exitErr *exec.ExitError
+	var processErr *ProcessError
+	return errors.As(waitErr, &exitErr) || errors.As(waitErr, &processErr) || errors.Is(waitErr, context.Canceled)
+}
+
+func (run *processRun) requestCancellation() {
+	run.cancelOnce.Do(func() {
+		run.mu.Lock()
+		run.stopping = true
+		if run.cancelIntent != nil {
+			close(run.cancelIntent)
+		}
+		process := run.process
+		cancelContext := run.cancelContext
+		run.mu.Unlock()
+		if process != nil {
+			if err := process.TerminateTree(); err != nil && !errors.Is(err, ErrTreeCleanupUnconfirmed) && !errors.Is(err, os.ErrProcessDone) {
+				run.mu.Lock()
+				run.cancelErr = errors.Join(run.cancelErr, err)
+				run.mu.Unlock()
+			}
+		}
+		if cancelContext != nil {
+			cancelContext()
+		}
+	})
+}
+
+func processCancelError(run *processRun, existing error) error {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	var lifecycleErr error
+	if run.cancelErr != nil && !errorContains(existing, run.cancelErr) {
+		lifecycleErr = errors.Join(lifecycleErr, fmt.Errorf("cancel Codex process tree: %w", run.cancelErr))
+	}
+	if run.cleanupErr != nil && !errorContains(existing, run.cleanupErr) {
+		lifecycleErr = errors.Join(lifecycleErr, fmt.Errorf("Codex process cleanup: %w", run.cleanupErr))
+	}
+	return lifecycleErr
+}
+
+func errorContains(err, target error) bool {
+	if err == nil || target == nil {
+		return false
+	}
+	if errors.Is(err, target) {
+		return true
+	}
+	if joined, ok := target.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if errorContains(err, cause) {
+				return true
+			}
+		}
+	}
+	if wrapped, ok := target.(interface{ Unwrap() error }); ok {
+		return errorContains(err, wrapped.Unwrap())
+	}
+	return false
 }
 
 func (p *Provider) addRunError(run *processRun, err error) {
@@ -695,14 +850,13 @@ func (p *Provider) Interrupt(ctx context.Context, ref ports.SessionRef) error {
 		run.mu.Unlock()
 		return ErrSessionClosed
 	}
-	run.stopping = true
 	run.mu.Unlock()
-	run.cancel()
+	run.requestCancellation()
 	err = waitForRun(ctx, run)
 	if errors.Is(err, context.Canceled) {
-		return nil
+		err = nil
 	}
-	return err
+	return errors.Join(err, processCancelError(run, err))
 }
 
 func (p *Provider) Resume(_ context.Context, ref ports.SessionRef) (ports.SessionRef, error) {
@@ -721,25 +875,20 @@ func (p *Provider) Close(ctx context.Context, ref ports.SessionRef) error {
 	if err != nil {
 		return err
 	}
-	run.mu.Lock()
-	if !run.finished {
-		run.stopping = true
-	}
-	run.mu.Unlock()
-	run.cancel()
+	run.requestCancellation()
 	waitErr := waitForRun(ctx, run)
 	if errors.Is(waitErr, context.Canceled) {
 		waitErr = nil
 	}
 	if waitErr != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return errors.Join(ctx.Err(), processCancelError(run, waitErr))
 	}
 	p.mu.Lock()
 	if p.runs[ref.SessionID] == run {
 		delete(p.runs, ref.SessionID)
 	}
 	p.mu.Unlock()
-	return waitErr
+	return errors.Join(waitErr, processCancelError(run, waitErr))
 }
 
 func (p *Provider) Wait(ctx context.Context, ref ports.SessionRef) error {

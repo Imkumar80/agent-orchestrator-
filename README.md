@@ -2,7 +2,247 @@
 
 Agent Orchestrator is a local Go service that starts and tracks coding-agent tasks. It keeps task and session state in SQLite, provides an HTTP API, and includes a command-line client and interactive terminal dashboard.
 
-The orchestrator owns session coordination and lifecycle. Agent-specific execution lives behind provider adapters. **Today, Codex CLI is the only implemented provider.** This is an early, single-user local MVP.
+The orchestrator owns session coordination and lifecycle. Agent-specific execution lives behind provider adapters. Codex has a built-in adapter and can also use the opt-in generic ACP v1 adapter, which runs every other subprocess agent. Recognizing a provider name does not establish installation, authentication or live compatibility. This is a single-user local application.
+
+## Guided onboarding
+
+The local Codex MVP has passed a real coding task, exact file verification, SSE,
+Windows Job cleanup, SQLite persistence and same-database restart. See the
+[local release guide and acceptance evidence](docs/release.md) for packaging,
+checksums and the boundaries of this verification. Other providers and advanced
+multi-agent features remain separate milestones.
+
+To build checked local Windows/Linux release archives without changing PowerShell
+execution policy, run `go run ./cmd/package` from the repository root. Packages
+exclude user profiles, credentials, databases and workspaces, and include manifests
+and SHA-256 checksums. No release is published, staged or committed by that command.
+
+The implemented command flow is:
+
+```mermaid
+flowchart TD
+    A[Clone Repository] --> B[Build]
+    B --> C[Interactive Setup]
+    C --> D[Choose and Configure Provider]
+    D --> E[Verify Provider Authentication]
+    E --> F[Start Orchestrator Server]
+    F --> G[Run Doctor]
+    G --> H[Launch TUI]
+    H --> I[Create Task]
+    I --> J[Monitor Agent]
+    J --> K[Inspect Status, Events and Workspace Result]
+```
+
+After cloning, run these commands in the repository directory:
+
+```powershell
+go build -o agent-orchestrator.exe ./cmd/orchestrator
+.\agent-orchestrator.exe setup
+.\agent-orchestrator.exe start
+```
+
+On Linux use `go build -o agent-orchestrator ./cmd/orchestrator`, then
+`./agent-orchestrator setup` and `./agent-orchestrator start`.
+
+Setup detects the platform/dependencies, selects an existing workspace, loopback
+host/port, database and one or more provider executables. It guides provider-owned
+login and runs non-model authentication/session checks. Confirm before saving.
+Unavailable providers can be retained as disabled drafts; rerun setup to resume.
+No agent is installed and no credentials are requested or stored by the wizard.
+
+`start` starts the existing server, waits for its HTTP diagnostics, runs non-model
+doctor probes, then launches the TUI. A matching already-running daemon is reused;
+a conflicting daemon or port is rejected. Quit shuts down a server owned by this
+command, including normal session cleanup. An independently running daemon remains
+running. `start --no-tui` hosts the daemon in the foreground without opening a TUI.
+
+Profiles default to the OS user configuration directory under
+`agent-orchestrator/config.json`. Use `--config PATH` before the command or
+`ORCHESTRATOR_CONFIG` for another profile. Environment settings override profiles;
+the original environment-only `serve` and separate `tui` workflow still works.
+
+```powershell
+.\agent-orchestrator.exe --config C:\path\config.json doctor --probe
+.\agent-orchestrator.exe --config C:\path\config.json provider list
+```
+
+Doctor reports server, database, configuration, workspace, daemon and provider
+facts. HTTP health or ACP initialization never implies authenticated model access.
+An authenticated/initialized provider can accept an explicitly submitted task;
+its model readiness remains unverified until tested. Unauthenticated/unknown
+providers are not selectable in the New Task screen without successful explicit
+execution evidence. Doctor exits nonzero while full system readiness is unverified.
+This does not prevent the dashboard from opening to show actionable diagnostics.
+
+**Optional real model test:** this submits a real task and may incur provider
+charges. It is never run by setup, `start`, ordinary doctor or the TUI automatically.
+Run it only after deciding to approve that usage:
+
+```powershell
+.\agent-orchestrator.exe doctor --test-model codex --confirm-cost --workdir C:\path\workspace
+```
+
+Readiness evidence is scoped to this daemon and deployment, not a permanent model
+entitlement. The test checks a completed provider task; it is not an exhaustive
+model/tool certification. Claude currently lacks authenticated live acceptance
+in this environment. OpenCode/Hermes live compatibility is not claimed.
+
+The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
+Providers, Doctor, Settings, Workspace Results and Help. In Providers/Doctor, `p`
+runs non-model probes. Workspace Results uses bounded read-only inspection of the
+configured root; verify the task's actual workdir before interpreting a file as its
+result. Settings/provider edits use the resumable setup wizard and a server restart.
+`PgUp`/`PgDown` scroll operational screens. See [productization details and evidence](docs/productization.md).
+
+### Architecture and relationships (implemented)
+
+```mermaid
+flowchart LR
+    CLI[CLI and TUI] --> HTTP[HTTP API and SSE]
+    HTTP --> Coord[Coordinator and Planner]
+    Coord --> Manager[Session Manager]
+    Manager --> Registry[Provider Registry]
+    Registry --> Codex[Codex Adapter]
+    Registry --> ACP[Generic ACP Adapter]
+    ACP --> Protocol[ACP v1 Client]
+    Protocol --> Supervisor[Shared Process Supervisor]
+    Codex --> Supervisor
+    Supervisor --> OS[Owned Agent Process Tree]
+    Manager --> DB[(SQLite)]
+    ACP --> Broker[Event Broker]
+    Codex --> Broker
+    Broker --> HTTP
+```
+
+```mermaid
+classDiagram
+    class Profile
+    class Config
+    class Runner
+    class Application
+    class DiagnosticsService
+    class AgentProvider
+    class ProcessSupervisor
+    Profile --> Config : defaults
+    Runner --> Application : owns start context
+    Application --> DiagnosticsService : injects into HTTP
+    Application --> AgentProvider : constructs through registry
+    AgentProvider --> ProcessSupervisor : process ownership
+    Runner --> DiagnosticsService : HTTP for running daemon
+```
+
+### First-run setup and authentication (implemented; provider checks can be unknown)
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Setup
+    participant Profile
+    participant SQLite
+    User->>Setup: setup
+    Setup->>User: Platform, workspace, daemon and provider questions
+    Setup->>User: Provider-owned login instructions
+    User->>Setup: Continue or retain disabled draft
+    Setup->>User: Confirm save
+    User->>Setup: yes
+    Setup->>Profile: Atomic private profile save
+    Setup->>SQLite: Initialize or verify existing schema
+    Setup-->>User: Run start; rerun setup to resume
+```
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant SetupDoctor as Setup or Doctor
+    participant ProviderCLI
+    participant ACPAgent
+    User->>ProviderCLI: Explicit interactive login outside daemon
+    SetupDoctor->>ProviderCLI: Supported non-model status check
+    ProviderCLI-->>SetupDoctor: Authenticated, required, error or unknown
+    opt ACP provider probe
+        SetupDoctor->>ACPAgent: Owned process, initialize v1 and session/new
+        ACPAgent-->>SetupDoctor: Session initialized or error
+        SetupDoctor->>ACPAgent: Stop and observe independent cleanup
+    end
+    SetupDoctor-->>User: Model readiness remains unverified
+    opt Explicit cost-approved model test
+        User->>SetupDoctor: doctor --test-model NAME --confirm-cost
+        SetupDoctor-->>User: Canonical task result and readiness evidence
+    end
+```
+
+### Server startup and doctor (implemented)
+
+```mermaid
+sequenceDiagram
+    participant Start
+    participant App
+    participant SQLite
+    participant HTTP
+    participant TUI
+    Start->>HTTP: Check deployment identity at configured endpoint
+    alt Matching daemon exists
+        HTTP-->>Start: Reuse without taking ownership
+    else No daemon; port available
+        Start->>App: Existing composition with owned context
+        App->>SQLite: Open, migrate, acquire lease and recover
+        App->>HTTP: Serve after recovery
+        Start->>HTTP: Confirm health and deployment identity
+    end
+    Start->>HTTP: Doctor non-model probes
+    HTTP-->>Start: Independent server and provider facts
+    Start->>TUI: Open HTTP client dashboard
+```
+
+### Task execution and cancellation (implemented; live agent access required)
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant TUI
+    participant HTTP
+    participant Coordinator
+    participant Manager
+    participant Provider
+    participant SQLite
+    User->>TUI: Description, provider and workspace
+    TUI->>HTTP: Read provider readiness; submit task
+    HTTP->>Coordinator: Execute task
+    Coordinator->>Manager: Create and start canonical session
+    Manager->>Provider: Start with canonical ID
+    Provider-->>Manager: Distinct native session reference
+    Manager->>SQLite: Persist lifecycle facts
+    Provider-->>HTTP: Provider-neutral events through broker
+    HTTP-->>TUI: Live-only SSE
+    Provider-->>Manager: Execution waiter outcome
+    Manager->>SQLite: Persist authoritative terminal state
+    TUI->>HTTP: Inspect status and bounded workspace output
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> starting
+    starting --> running
+    starting --> failed : startup failure
+    running --> completed : successful execution
+    running --> failed : unexpected failure
+    starting --> cancelling : persist cancellation intent
+    running --> cancelling : persist cancellation intent
+    cancelling --> completed : successful completion wins race
+    cancelling --> interrupted : required interruption evidence
+    cancelling --> failed : unconfirmed stop or execution failure
+    completed --> [*]
+    failed --> [*]
+    interrupted --> [*]
+```
+
+OS root exit, protocol completion, cancellation acknowledgment and tree cleanup
+are separate facts. The existing manager remains authoritative. Diagram edges
+summarize the common execution path; see the recovery guide for recovery statuses
+and shutdown distinctions. Planned, unimplemented additions include in-TUI config
+editing, interactive tool-permission approval, durable event replay and certified
+live integration for every catalogued ACP provider.
 
 ## Run it locally
 
@@ -81,7 +321,7 @@ go run ./cmd/server
 | --- | --- | --- |
 | `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Server listen address. |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
-| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Codex is the only implemented adapter. |
+| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json`). |
 | `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
 | `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Grace period for server shutdown and session cleanup. |
 | `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server URL used by the CLI. |
@@ -203,7 +443,7 @@ Events are live-only and held in memory. They are not replayed after reconnect o
 
 ## Current limitations
 
-- Codex CLI is the only implemented provider. Other provider names are not usable just because the architecture has a provider registry.
+- Codex is built in; the generic ACP adapter is implemented, but each real agent/version still needs separate runtime verification. Catalogued provider names alone do not imply compatibility or readiness.
 - The API has no authentication or authorization. It binds to loopback by default; do not expose it to an untrusted network.
 - `/health` checks process liveness only, not readiness.
 - Session state is persisted in SQLite, but event history is not.

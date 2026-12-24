@@ -364,7 +364,7 @@ func (m *Model) cancelDetailWork() {
 }
 
 func (m Model) beginCancelSession() (Model, tea.Cmd) {
-	if m.detail.cancelling || !cancellationEligible(m.detail.session.Status) || m.api == nil {
+	if m.detail.cancelling || !cancellationEligible(m.detail.session.Status) || !m.providerAllowsCancellation(m.detail.session.Provider) || m.api == nil {
 		return m, nil
 	}
 	m.detail.cancelSeq++
@@ -401,7 +401,10 @@ func (m *Model) acceptCancelResult(msg sessionCancelResultMsg) tea.Cmd {
 	if msg.response.AlreadyTerminal {
 		m.detail.cancelNote = fmt.Sprintf("Session was already terminal (%s); no interruption was performed.", msg.response.Session.Status)
 	} else if msg.response.Accepted {
-		m.detail.cancelNote = fmt.Sprintf("Cancellation confirmed by the server; returned status: %s.", msg.response.Session.Status)
+		m.detail.cancelNote = fmt.Sprintf("Cancellation accepted by the server; current status: %s. Status confirms whether execution has terminated.", msg.response.Session.Status)
+		if msg.response.ProviderAcknowledgmentStatus != "" {
+			m.detail.cancelNote += " Provider acknowledgment: " + msg.response.ProviderAcknowledgmentStatus + "."
+		}
 	} else {
 		m.detail.cancelErr = errors.New("server did not confirm cancellation")
 	}
@@ -469,7 +472,7 @@ func (m Model) updateDetailKey(key string) (Model, tea.Cmd) {
 		m.detail.streamErr = nil
 		return m.beginDetailLoad(true)
 	case "c":
-		if cancellationEligible(m.detail.session.Status) && !m.detail.cancelling {
+		if cancellationEligible(m.detail.session.Status) && m.providerAllowsCancellation(m.detail.session.Provider) && !m.detail.cancelling {
 			m.detail.confirmCancel = true
 			m.inputFocused = true
 		}
@@ -544,6 +547,9 @@ func (m Model) renderSessionDetail(width int) string {
 		fmt.Sprintf("Created                    %s", s.CreatedAt.Local().Format(time.RFC3339)),
 		fmt.Sprintf("Updated                    %s", s.UpdatedAt.Local().Format(time.RFC3339)),
 	)
+	if s.Usage != nil {
+		rows = append(rows, fmt.Sprintf("Tokens                     %d (input %d, of which cached %d; output %d)", s.Usage.Total(), s.Usage.InputTokens, s.Usage.CachedInputTokens, s.Usage.OutputTokens))
+	}
 	if s.NativeProviderSessionID != "" {
 		rows = append(rows, fmt.Sprintf("Native provider session ID %s", s.NativeProviderSessionID))
 	}
@@ -596,7 +602,7 @@ func (m Model) renderSessionDetail(width int) string {
 		rows = append(rows, "", m.theme.warning.Render("Cancelling…"))
 	}
 	shortcuts := "r: refresh   e: reconnect events   Esc: sessions"
-	if cancellationEligible(s.Status) && !d.cancelling {
+	if cancellationEligible(s.Status) && m.providerAllowsCancellation(s.Provider) && !d.cancelling {
 		shortcuts += "   c: cancel"
 	}
 	rows = append(rows, "", shortcuts)
@@ -672,7 +678,7 @@ func sessionLoadErrorKind(err error) (disconnected bool) {
 func isActiveSession(status domain.SessionStatus) bool { return !status.Terminal() }
 
 func cancellationEligible(status domain.SessionStatus) bool {
-	return status == domain.SessionRunning || status == domain.SessionWaitingForInput
+	return status == domain.SessionRunning || status == domain.SessionWaitingForInput || status == domain.SessionCancelling
 }
 
 func displaySessionStatus(status domain.SessionStatus) string {

@@ -1,0 +1,13 @@
+{
+  "name": "codex",
+  "executable": "C:/Program Files/nodejs/node.exe",
+  "args": ["C:/tools/codex-acp/node_modules/@agentclientprotocol/codex-acp/dist/index.js"],
+  "directory": "",
+  "environment": {},
+  "startup_timeout": "60s",
+  "shutdown_timeout": "15s",
+  "drain_timeout": "5s",
+  "event_timeout": "1s",
+  "buffer": 256,
+  "model": ""
+}

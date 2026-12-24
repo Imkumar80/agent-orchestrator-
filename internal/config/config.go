@@ -36,11 +36,23 @@ type Config struct {
 	GracefulShutdown      time.Duration
 	MemoryEnabled         bool
 	MemoryContextMaxBytes int
+	ACP                   *ACPProcess
+	ACPProviders          []ACPProcess
+	Workspace             string
+	ProviderProfiles      []ProviderProfile
 }
 
 // Load reads configuration from the process environment.
 func Load() (Config, error) {
-	return LoadFromLookup(os.LookupEnv)
+	lookup, profile, err := ProfileLookup(os.LookupEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	c, err := LoadFromLookup(lookup)
+	if profile != nil {
+		c.ProviderProfiles = profile.Providers
+	}
+	return c, err
 }
 
 // LoadFromLookup parses environment settings with an injectable lookup for
@@ -63,6 +75,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		GracefulShutdown:      DefaultShutdownWindow,
 		MemoryEnabled:         true,
 		MemoryContextMaxBytes: DefaultMemoryContextMaxBytes,
+		Workspace:             get(EnvWorkspace, ""),
 	}
 	if config.HTTPAddress == "" {
 		return Config{}, fmt.Errorf("%s must not be empty", EnvHTTPAddress)
@@ -106,6 +119,16 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s must be a positive integer", EnvMemoryContextBytes)
 		}
 		config.MemoryContextMaxBytes = limit
+	}
+	if raw, present := lookup(EnvACPConfig); present {
+		parsed, err := parseACPDefinitions(raw, config.EnabledProviders)
+		if err != nil {
+			return Config{}, err
+		}
+		config.ACPProviders = parsed
+		if len(parsed) > 0 {
+			config.ACP = &config.ACPProviders[0]
+		}
 	}
 	return config, nil
 }

@@ -408,6 +408,12 @@ func newCoordinatorRepository() *coordinatorRepository {
 	return &coordinatorRepository{sessions: make(map[domain.SessionID]domain.Session)}
 }
 
+func (r *coordinatorRepository) SaveMemoryTrace(context.Context, domain.SessionID, domain.SessionMemoryTrace) error {
+	return nil
+}
+func (r *coordinatorRepository) GetMemoryTrace(context.Context, domain.SessionID) (domain.SessionMemoryTrace, error) {
+	return domain.SessionMemoryTrace{}, errors.New("memory trace not found")
+}
 func (r *coordinatorRepository) Create(_ context.Context, value domain.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

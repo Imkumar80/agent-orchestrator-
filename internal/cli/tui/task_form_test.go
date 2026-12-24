@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
 )
 
 type taskFormAPI struct {
@@ -71,7 +72,7 @@ func TestNewTaskFormInitializationAndProviderLoading(t *testing.T) {
 	}
 	api := &taskFormAPI{providers: []client.Provider{
 		{Name: domain.ProviderCodex, Available: false},
-		{Name: domain.ProviderOpenCode, Available: true},
+		{Name: domain.ProviderOpenCode, Available: true, Readiness: &readiness.Provider{CanSubmit: true}},
 	}}
 	m := NewModel(api, "server", "test")
 	m, _ = m.openNewTask()
@@ -97,9 +98,9 @@ func TestProviderSelectionSkipsUnavailableChoices(t *testing.T) {
 	form := newTaskForm()
 	form.applyProviders([]client.Provider{
 		{Name: domain.ProviderCodex, Available: false},
-		{Name: domain.ProviderOpenCode, Available: true},
+		{Name: domain.ProviderOpenCode, Available: true, Readiness: &readiness.Provider{CanSubmit: true}},
 		{Name: domain.ProviderHermes, Available: false},
-		{Name: domain.ProviderOpenClaw, Available: true},
+		{Name: domain.ProviderOpenClaw, Available: true, Readiness: &readiness.Provider{CanSubmit: true}},
 	}, nil)
 	if form.provider != 1 {
 		t.Fatalf("initial provider = %d, want first available provider", form.provider)
@@ -132,7 +133,7 @@ func TestTaskFormValidation(t *testing.T) {
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			form := newTaskForm()
-			form.applyProviders([]client.Provider{{Name: domain.ProviderCodex, Available: true}}, nil)
+			form.applyProviders([]client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}, nil)
 			form.description.SetValue(test.description)
 			form.directory.SetValue(test.directory)
 			if got := form.validate(); !strings.Contains(got, test.want) {
@@ -144,7 +145,7 @@ func TestTaskFormValidation(t *testing.T) {
 
 func TestValidTaskSubmissionUsesExactFieldsAndRendersAcceptedSession(t *testing.T) {
 	workdir := t.TempDir()
-	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderOpenCode, Available: true}}}
+	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderOpenCode, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 	var got domain.Task
 	api.create = func(_ context.Context, task domain.Task) (client.TaskResponse, error) {
 		got = task
@@ -191,7 +192,7 @@ func TestTaskSubmissionRendersAPIAndNetworkErrors(t *testing.T) {
 		{name: "network", err: errors.New("connection refused"), want: "connection refused"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true}}}
+			api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 			api.create = func(context.Context, domain.Task) (client.TaskResponse, error) {
 				return client.TaskResponse{}, test.err
 			}
@@ -215,7 +216,7 @@ func TestTaskSubmissionPreventsDuplicates(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
-	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true}}}
+	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 	api.create = func(context.Context, domain.Task) (client.TaskResponse, error) {
 		calls.Add(1)
 		close(started)
@@ -272,7 +273,7 @@ func TestTaskSuccessNavigationBack(t *testing.T) {
 }
 
 func TestNewTaskFocusedTypingDoesNotTriggerGlobalShortcuts(t *testing.T) {
-	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true}}}
+	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 	m := openLoadedTaskForm(t, api)
 	updated, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: 'q', Text: "q"}))
 	m = updated.(Model)
@@ -283,7 +284,7 @@ func TestNewTaskFocusedTypingDoesNotTriggerGlobalShortcuts(t *testing.T) {
 
 func TestTaskSubmissionRespectsContextCancellation(t *testing.T) {
 	started := make(chan struct{})
-	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true}}}
+	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 	api.create = func(ctx context.Context, _ domain.Task) (client.TaskResponse, error) {
 		close(started)
 		<-ctx.Done()
@@ -312,7 +313,7 @@ func TestTaskSubmissionRespectsContextCancellation(t *testing.T) {
 
 func TestEscapeCancelsTaskSubmissionAndReturnsToDashboard(t *testing.T) {
 	started := make(chan struct{})
-	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true}}}
+	api := &taskFormAPI{providers: []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}}
 	api.create = func(ctx context.Context, _ domain.Task) (client.TaskResponse, error) {
 		close(started)
 		<-ctx.Done()
@@ -347,7 +348,7 @@ func TestProviderListErrorCanBeRetried(t *testing.T) {
 		t.Fatal("provider-list error was not rendered")
 	}
 	api.providersErr = nil
-	api.providers = []client.Provider{{Name: domain.ProviderCodex, Available: true}}
+	api.providers = []client.Provider{{Name: domain.ProviderCodex, Available: true, Readiness: &readiness.Provider{CanSubmit: true}}}
 	updated, retry := m.updateTaskKey(tea.KeyPressMsg(tea.Key{Code: 'r', Mod: tea.ModCtrl}))
 	if retry == nil {
 		t.Fatal("Ctrl+R did not retry provider discovery")
