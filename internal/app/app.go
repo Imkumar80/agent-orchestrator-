@@ -86,7 +86,7 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	go renewLease(leaseCtx, repository, owner, leaseTTL, leaseLost, logger)
 	stopLeftoverAgents(executionCtx, repository, logger)
 	for _, name := range cfg.EnabledProviders {
-		if _, withheld := providers.AgentEnvironment(name, cfg.AgentEnvironment); len(withheld) > 0 {
+		if _, withheld := providers.AgentEnvironment(cfg.LoginProvider(name), cfg.AgentEnvironment); len(withheld) > 0 {
 			logger.Info("agent does not see these server variables", "provider", name, "names", withheld, "setting", config.EnvAgentEnvironment)
 		}
 	}

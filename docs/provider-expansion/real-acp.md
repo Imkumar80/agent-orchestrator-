@@ -1,5 +1,7 @@
 # Using a real ACP agent
 
+All settings are described in [acp-runtime-configuration.md](acp-runtime-configuration.md).
+
 Tested on 2026-12-24, on Windows 11 with Node 22.13.1: `@agentclientprotocol/codex-acp`
 2.18.0, logged in through the Codex CLI, with the model `gpt-6-luna`.
 No other ACP agent has been run with this project.

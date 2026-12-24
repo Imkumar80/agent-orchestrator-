@@ -198,8 +198,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 			err = &ports.ProviderStartupError{Stage: "acp_start", Category: category, ProcessCreated: created, Cause: &reasonedError{failure("startup_failed", errors.Join(err, r.failure(), r.cleanupError())), failureReason(errors.Join(err, r.failure()), "")}}
 		}
 	}()
-	environment, _ := providers.AgentEnvironment(p.Name(), p.config.PassEnvironment)
-	environment = append(environment, providers.SessionMarker+"="+string(request.SessionID))
+	environment, _ := providers.AgentEnvironment(p.config.LoginProvider, p.config.PassEnvironment)
 	keys := make([]string, 0, len(p.config.Environment))
 	for k := range p.config.Environment {
 		keys = append(keys, k)
@@ -208,6 +207,8 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	for _, k := range keys {
 		environment = append(environment, k+"="+p.config.Environment[k])
 	}
+	// Last, so that no override can hide the process from crash cleanup.
+	environment = append(environment, providers.SessionMarker+"="+string(request.SessionID))
 	directory := p.config.Directory
 	if directory == "" {
 		directory = request.Task.WorkingDirectory

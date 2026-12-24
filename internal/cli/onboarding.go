@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -431,6 +432,19 @@ func printProvider(w io.Writer, p readiness.Provider) {
 		if v.Remediation != "" {
 			fmt.Fprintln(w, "  "+v.Remediation)
 		}
+	}
+	if a := p.ACP; a != nil {
+		list := func(values []string) string {
+			if len(values) == 0 {
+				return "none advertised"
+			}
+			return strings.Join(values, ", ")
+		}
+		fmt.Fprintf(w, "  Agent: %s %s (runtime label: %s)\n", cmp.Or(a.Name, "did not identify itself"), a.Version, cmp.Or(a.Runtime, "none"))
+		fmt.Fprintf(w, "  Modes: %s (agent default: %s)\n", list(a.Modes), cmp.Or(a.Mode, "unknown"))
+		fmt.Fprintf(w, "  Models: %s (agent default: %s)\n", list(a.Models), cmp.Or(a.Model, "unknown"))
+		fmt.Fprintf(w, "  Load session: %t; session capabilities: %s\n", a.LoadSession, list(a.SessionCapabilities))
+		fmt.Fprintln(w, "  Streaming, cancellation and permission requests are part of ACP v1 but not advertised; token usage is not advertised. Only a real task shows whether they work.")
 	}
 }
 func (r Runner) printDiagnostics(report readiness.Report) error {

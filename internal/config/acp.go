@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 )
 
 const EnvACPConfig = "ORCHESTRATOR_ACP_CONFIG"
+
+var runtimeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func parseACPDefinitions(raw string, enabled []domain.AgentProvider) ([]ACPProcess, error) {
 	var objects []json.RawMessage
@@ -40,23 +43,48 @@ func parseACPDefinitions(raw string, enabled []domain.AgentProvider) ([]ACPProce
 // ACPProcess is opt-in deployment data, not a concrete provider dependency.
 // Existing domain/SQLite identifiers are retained; no new provider ID is added.
 type ACPProcess struct {
-	Name            domain.AgentProvider `json:"name"`
-	Executable      string               `json:"executable"`
-	Args            []string             `json:"args"`
-	Directory       string               `json:"directory,omitempty"`
-	Environment     map[string]string    `json:"environment,omitempty"`
-	StartupTimeout  string               `json:"startup_timeout,omitempty"`
-	ShutdownTimeout string               `json:"shutdown_timeout,omitempty"`
-	DrainTimeout    string               `json:"drain_timeout,omitempty"`
-	EventTimeout    string               `json:"event_timeout,omitempty"`
-	Buffer          int                  `json:"buffer,omitempty"`
-	AuthMethodID    string               `json:"auth_method_id,omitempty"`
-	LoadSessionID   string               `json:"load_session_id,omitempty"`
-	Model           string               `json:"model,omitempty"`
-	Mode            string               `json:"mode,omitempty"`
+	Name domain.AgentProvider `json:"name"`
+	// Runtime says which program this is when Name alone does not, for example
+	// another agent configured under a provider name that is otherwise unused.
+	Runtime string `json:"runtime,omitempty"`
+	// Transport is how the agent is reached. Only "stdio" (default) is implemented.
+	Transport       string            `json:"transport,omitempty"`
+	Executable      string            `json:"executable"`
+	Args            []string          `json:"args"`
+	Directory       string            `json:"directory,omitempty"`
+	Environment     map[string]string `json:"environment,omitempty"`
+	StartupTimeout  string            `json:"startup_timeout,omitempty"`
+	ShutdownTimeout string            `json:"shutdown_timeout,omitempty"`
+	DrainTimeout    string            `json:"drain_timeout,omitempty"`
+	EventTimeout    string            `json:"event_timeout,omitempty"`
+	Buffer          int               `json:"buffer,omitempty"`
+	AuthMethodID    string            `json:"auth_method_id,omitempty"`
+	LoadSessionID   string            `json:"load_session_id,omitempty"`
+	Model           string            `json:"model,omitempty"`
+	Mode            string            `json:"mode,omitempty"`
 	// PermissionPolicy answers the agent's permission requests: "deny" (default)
 	// or "allow_edits".
 	PermissionPolicy string `json:"permission_policy,omitempty"`
+}
+
+// loginRuntimes are the bridges that use the login of the provider they are named after.
+var loginRuntimes = map[domain.AgentProvider]string{domain.ProviderCodex: "codex-acp", domain.ProviderClaude: "claude-agent-acp"}
+
+// LoginProvider returns the provider whose login the runtime uses, or "" when
+// Runtime names another program. That program must not get the login's variables.
+func (c ACPProcess) LoginProvider() domain.AgentProvider {
+	if c.Runtime == "" || c.Runtime == loginRuntimes[c.Name] {
+		return c.Name
+	}
+	return ""
+}
+
+// LoginProvider returns the provider whose login variables the agent may see.
+func (c Config) LoginProvider(name domain.AgentProvider) domain.AgentProvider {
+	if definition := c.ACPDefinition(name); definition != nil {
+		return definition.LoginProvider()
+	}
+	return name
 }
 
 // ACPDefinition returns the explicit ACP process for a provider, or nil. Codex
@@ -95,6 +123,12 @@ func parseACP(raw string, enabled []domain.AgentProvider) (*ACPProcess, error) {
 	}
 	if strings.TrimSpace(c.Executable) == "" {
 		return nil, errors.New("ACP executable is required")
+	}
+	if c.Runtime != "" && !runtimeName.MatchString(c.Runtime) {
+		return nil, errors.New("ACP runtime must be a short name of letters, digits, dots, dashes or underscores")
+	}
+	if c.Transport != "" && c.Transport != "stdio" {
+		return nil, errors.New(`ACP transport must be "stdio"; no other transport is implemented`)
 	}
 	for _, value := range []string{c.StartupTimeout, c.ShutdownTimeout, c.DrainTimeout, c.EventTimeout} {
 		if value != "" {

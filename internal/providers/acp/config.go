@@ -59,9 +59,10 @@ type Config struct {
 	DrainTimeout      time.Duration
 	EventTimeout      time.Duration
 	Buffer            int
-	MaxMessageBytes   int      // Largest protocol message; zero selects the default.
-	PassEnvironment   []string // Secret-looking server variables the agent may see.
-	CaptureStderr     bool     // Opt-in trusted diagnostics, never events or logs.
+	MaxMessageBytes   int                  // Largest protocol message; zero selects the default.
+	PassEnvironment   []string             // Secret-looking server variables the agent may see.
+	LoginProvider     domain.AgentProvider // Whose login variables the agent may see; empty for none.
+	CaptureStderr     bool                 // Opt-in trusted diagnostics, never events or logs.
 	PermissionPolicy  PermissionPolicy
 	PermissionHandler PermissionHandler
 	AuthMethodID      string             // Explicit selection only; empty does not authenticate.
