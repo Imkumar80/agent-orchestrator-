@@ -2,10 +2,13 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +24,7 @@ const (
 	errorCodeProviderStartFailed    = "provider_start_failed"
 	errorCodeSessionPersistFailed   = "session_persistence_failed"
 	errorCodeInvalidProviderSession = "invalid_provider_session"
+	errorCodeForced                 = "cancellation_forced"
 )
 
 // Manager coordinates durable sessions with registered agent providers.
@@ -90,7 +94,30 @@ func NewManagerWithLogger(repository ports.SessionRepository, registry *provider
 	}, nil
 }
 
-// Create validates a task and persists a new pending session.
+// ErrTaskExists is returned by Create together with the session that an earlier,
+// identical request for the task created. That session must not be started again.
+var ErrTaskExists = errors.New("task already has a session")
+
+// requestHash identifies what a task asks for, without its creation time.
+func requestHash(task domain.Task) string {
+	task.CreatedAt = time.Time{}
+	raw, _ := json.Marshal(task) // strings and a time cannot fail
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// ExistingSession returns the session an identical earlier request created. A
+// task ID reused for a different request returns domain.ErrTaskConflict.
+func (m *Manager) ExistingSession(ctx context.Context, task domain.Task) (domain.Session, bool, error) {
+	store, ok := m.repository.(ports.TaskSessionStore)
+	if !ok {
+		return domain.Session{}, false, nil
+	}
+	return store.SessionForTask(ctx, task.ID, requestHash(task))
+}
+
+// Create validates a task and persists a new pending session. If the task
+// already has one, that session is returned with ErrTaskExists.
 func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session, error) {
 	if m == nil || m.repository == nil {
 		return domain.Session{}, ErrInvalidDependency
@@ -100,6 +127,13 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 	}
 	if err := task.Validate(); err != nil {
 		return domain.Session{}, err
+	}
+	// First, because a repeated request must not be judged by the effects of the
+	// original one, such as its continued conversation now being active.
+	if existing, found, err := m.ExistingSession(ctx, task); err != nil {
+		return domain.Session{}, err
+	} else if found {
+		return existing, ErrTaskExists
 	}
 	if _, err := m.continuation(ctx, task); err != nil {
 		return domain.Session{}, err
@@ -119,6 +153,16 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 	}
 	if err := session.Validate(); err != nil {
 		return domain.Session{}, err
+	}
+	if store, ok := m.repository.(ports.TaskSessionStore); ok {
+		stored, created, err := store.CreateForTask(ctx, session, requestHash(task))
+		if err != nil {
+			return domain.Session{}, fmt.Errorf("create session for task %q: %w", task.ID, err)
+		}
+		if !created {
+			return stored, ErrTaskExists
+		}
+		return stored, nil
 	}
 	if err := m.repository.Create(ctx, session); err != nil {
 		return domain.Session{}, fmt.Errorf("create session for task %q: %w", task.ID, err)
@@ -178,6 +222,9 @@ func (m *Manager) CreateAndStart(ctx context.Context, task domain.Task) (domain.
 // through the existing provider request without changing the user task.
 func (m *Manager) CreateAndStartWithContext(ctx context.Context, task domain.Task, memoryContext string) (domain.Session, error) {
 	session, err := m.Create(ctx, task)
+	if errors.Is(err, ErrTaskExists) {
+		return session, nil
+	}
 	if err != nil {
 		return domain.Session{}, err
 	}
@@ -292,11 +339,12 @@ func (m *Manager) start(ctx context.Context, id domain.SessionID, task domain.Ta
 			NativeProviderSessionID: ref.NativeProviderSessionID,
 		}
 		cleanupErr := closeProviderForCleanup(ctx, provider, cleanupRef)
+		release(provider, cleanupRef)
 		cause := fmt.Errorf("start provider %q: %w", starting.Provider, startErr)
 		if cleanupErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("clean up failed provider start: %w", cleanupErr))
 		}
-		return m.failIfStarting(ctx, starting.ID, cause, errorCodeProviderStartFailed, fmt.Sprintf("provider %q failed to start the session", starting.Provider))
+		return m.failIfStarting(ctx, starting.ID, cause, errorCodeProviderStartFailed, withReason(fmt.Sprintf("provider %q failed to start the session", starting.Provider), startErr))
 	}
 	if ref.SessionID != starting.ID {
 		cause := fmt.Errorf("%w: got session ID %q, want %q", ErrInvalidProviderSession, ref.SessionID, starting.ID)
@@ -493,6 +541,7 @@ func (m *Manager) observeExecution(ctx context.Context, waiter ports.AgentExecut
 			m.observeMu.Lock()
 			delete(m.observed, ref.SessionID)
 			m.observeMu.Unlock()
+			release(waiter, ref)
 			break
 		}
 		m.logger.Warn("asynchronous session outcome persistence attempt failed", "session_id", ref.SessionID, "attempt", attempt+1, "error", persistErr)
@@ -530,7 +579,12 @@ func (m *Manager) persistObservedOutcome(ctx context.Context, id domain.SessionI
 	}
 	next := domain.SessionCompleted
 	var failure *domain.ErrorInfo
-	if errors.Is(err, context.Canceled) {
+	var forced ports.ProviderForcedStop
+	if current.Status == domain.SessionCancelling && current.Error != nil && errors.As(err, &forced) && forced.ForcedStop() {
+		// Stopped as requested, but not by the agent's own doing.
+		next = domain.SessionInterrupted
+		failure = &domain.ErrorInfo{Code: errorCodeForced, Message: current.Error.Message + "; the agent ignored it, so its process was terminated"}
+	} else if errors.Is(err, context.Canceled) {
 		if current.Status == domain.SessionCancelling && current.Error != nil {
 			next = domain.SessionInterrupted
 			failure = current.Error
@@ -543,23 +597,42 @@ func (m *Manager) persistObservedOutcome(ctx context.Context, id domain.SessionI
 		failure = &domain.ErrorInfo{Code: "provider_execution_timeout", Message: "provider execution exceeded its time limit"}
 	} else if err != nil {
 		next = domain.SessionFailed
-		message := "provider execution exited with an error; inspect the session events for details"
-		var reason ports.ProviderFailureReason
-		if errors.As(err, &reason) {
-			if value := boundedFailureReason(reason.ProviderFailureReason()); value != "" {
-				message += ": " + value
-			}
-		}
-		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: message}
+		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: withReason("provider execution exited with an error; inspect the session events for details", err)}
 	}
 	_, err = m.lifecycle.transitionLocked(ctx, current, next, failure, func(updated *domain.Session) { updated.Usage = usage })
 	if err == nil {
 		m.clearShutdownStart(id)
+		if next == domain.SessionFailed {
+			// The message may quote the agent, so only the code is logged.
+			m.logger.Warn("agent session failed", "session_id", id, "provider", current.Provider, "error_code", failure.Code)
+		}
 	}
 	return err
 }
 
+// release lets the provider drop its state for an execution whose outcome is
+// stored. The parameter is a provider or its waiter capability.
+func release(provider any, ref ports.SessionRef) {
+	if releaser, ok := provider.(ports.AgentExecutionReleaser); ok {
+		releaser.Release(ref)
+	}
+}
+
+func withReason(message string, err error) string {
+	var reason ports.ProviderFailureReason
+	if errors.As(err, &reason) {
+		if value := boundedFailureReason(reason.ProviderFailureReason()); value != "" {
+			return message + ": " + value
+		}
+	}
+	return message
+}
+
+// secretValue finds common credential formats in text that came from an agent.
+var secretValue = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;]+|\b(?:sk|gh[a-z]|github_pat|xox[a-z]|AKIA)[-_]?[A-Za-z0-9_-]{12,}`)
+
 func boundedFailureReason(reason string) string {
+	reason = secretValue.ReplaceAllString(reason, "${1}[redacted]")
 	reason = strings.ToValidUTF8(reason, "�")
 	reason = strings.TrimSpace(reason)
 	runes := []rune(reason)
@@ -600,6 +673,11 @@ func (m *Manager) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 				delete(m.observed, id)
 			}
 			m.observeMu.Unlock()
+			if current, getErr := m.get(ctx, id); getErr == nil && m.registry != nil {
+				if provider, getErr := m.registry.Get(current.Provider); getErr == nil {
+					release(provider, observation.ref)
+				}
+			}
 		} else {
 			m.observeMu.Lock()
 			if m.observed[id] == observation {
@@ -807,10 +885,36 @@ func (m *Manager) InterruptWithDetails(ctx context.Context, id domain.SessionID)
 	if status == "" {
 		status = "unknown"
 	}
+	if s.Status.Terminal() {
+		m.ackMu.Lock()
+		delete(m.acknowledged, id)
+		delete(m.ackStatus, id)
+		m.ackMu.Unlock()
+	}
+	// Delivering the request proves nothing about the execution. What the agent
+	// did with it is only known from how the execution ended.
+	no := false
+	switch {
+	case s.Status == domain.SessionInterrupted && s.Error != nil && s.Error.Code == errorCodeForced:
+		return s, &no, "terminated", err
+	case status != "acknowledged":
+	case s.Status == domain.SessionCancelling:
+		return s, nil, "requested", err
+	case s.Status == domain.SessionCompleted:
+		return s, &no, "finished_first", err
+	case s.Status == domain.SessionFailed:
+		return s, &no, "not_confirmed", err
+	}
 	if exists {
 		return s, &value, status, err
 	}
 	return s, nil, status, err
+}
+
+// WaitOutcome waits until the outcome of a started execution is stored, or could
+// not be stored, and returns the session. Without an execution it returns at once.
+func (m *Manager) WaitOutcome(ctx context.Context, id domain.SessionID) (domain.Session, error) {
+	return m.waitForObservedOutcome(ctx, id)
 }
 
 func (m *Manager) recordAcknowledgement(id domain.SessionID, status string) {
@@ -1064,6 +1168,9 @@ func (m *Manager) Close(ctx context.Context, id domain.SessionID) error {
 		return nil
 	}
 	if err := provider.Close(ctx, providerSessionRef(cancelling)); err != nil {
+		if latest, getErr := m.get(ctx, id); getErr == nil && latest.Status.Terminal() {
+			return nil // It ended, and was released, before the close reached it.
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("close provider session %q: %w", id, err)
 		}

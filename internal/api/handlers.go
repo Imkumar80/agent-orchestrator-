@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,10 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		Provider: request.Task.Provider, WorkingDirectory: request.Task.WorkingDirectory,
 		CreatedAt: time.Now().UTC(), Context: request.Task.Context, Model: request.Task.Model, ContinueSessionID: request.Task.ContinueSession,
 	}
+	if err := h.confine(&task); err != nil {
+		writeMappedError(w, err)
+		return
+	}
 	// Provider processes outlive the HTTP request. The application execution
 	// context owns accepted work; request cancellation is checked before dispatch.
 	session, err := h.coordinator.Execute(h.execContext, task)
@@ -137,6 +142,22 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, taskResponse{Accepted: true, Session: session})
+}
+
+// confine replaces the task's directory with its real path in the workspace.
+func (h *Handler) confine(task *domain.Task) error {
+	if h.operations.ResolveWorkspace == nil {
+		return nil
+	}
+	if err := task.Validate(); err != nil {
+		return err
+	}
+	directory, err := h.operations.ResolveWorkspace(task.WorkingDirectory)
+	if err != nil {
+		return err
+	}
+	task.WorkingDirectory = directory
+	return nil
 }
 
 func (h *Handler) logProviderStartupFailure(task domain.Task, session domain.Session, err error) {
@@ -185,6 +206,9 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeMappedError(w, err)
 		return
+	}
+	if taskID := domain.TaskID(r.URL.Query().Get("task_id")); taskID != "" {
+		items = slices.DeleteFunc(items, func(s domain.Session) bool { return s.TaskID != taskID })
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Sessions []domain.Session `json:"sessions"`
@@ -326,8 +350,20 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	// A session that ended before this subscription publishes nothing more. The
+	// first check runs after subscribing, so an end in between is not missed; the
+	// later ones cover a terminal event published before the end was stored.
+	check := time.NewTimer(0)
+	defer check.Stop()
 	for {
 		select {
+		case <-check.C:
+			current, err := h.sessions.Get(r.Context(), sessionID)
+			if err == nil && current.Status.Terminal() {
+				h.finishStream(w, flusher, current, eventCh)
+				return
+			}
+			check.Reset(streamCheckInterval)
 		case <-h.streamShutdown:
 			return
 		case <-r.Context().Done():
@@ -336,6 +372,7 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				if detailed != nil {
 					if reason := detailed.Err(); reason != nil && !errors.Is(reason, context.Canceled) {
+						_ = writeSSE(w, flusher, streamEvent(sessionID, "stream.disconnected", map[string]any{"reason": reason.Error()}, false))
 						h.logger.Warn("SSE event subscription ended", "session_id", sessionID, "reason", reason)
 					}
 				} else {
@@ -351,6 +388,33 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+}
+
+const streamCheckInterval = time.Second
+
+func streamEvent(id domain.SessionID, kind domain.AgentEventType, payload map[string]any, terminal bool) domain.AgentEvent {
+	now := time.Now().UTC()
+	data, _ := json.Marshal(payload)
+	return domain.AgentEvent{ID: fmt.Sprintf("stream-%s-%d", id, now.UnixNano()), SessionID: id, Type: kind, Timestamp: now, Payload: data, Terminal: terminal}
+}
+
+// finishStream sends the events already queued. If the terminal event is not
+// among them, the stored outcome is sent in its place.
+func (h *Handler) finishStream(w http.ResponseWriter, flusher http.Flusher, session domain.Session, events <-chan domain.AgentEvent) {
+	for {
+		select {
+		case event, open := <-events:
+			if open {
+				if writeSSE(w, flusher, event) != nil || event.Terminal {
+					return
+				}
+				continue
+			}
+		default:
+		}
+		_ = writeSSE(w, flusher, streamEvent(session.ID, "session.ended", map[string]any{"status": session.Status, "error": session.Error}, true))
+		return
 	}
 }
 

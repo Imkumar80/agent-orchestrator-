@@ -9,12 +9,55 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 )
 
-const unixCleanupPollInterval = 10 * time.Millisecond
+const (
+	unixCleanupPollInterval = 10 * time.Millisecond
+	// unixTerminateGrace is the time between SIGTERM and SIGKILL.
+	unixTerminateGrace = 250 * time.Millisecond
+)
+
+// guardScript outlives a crashed server. The kernel closes the server's end of
+// the pipe however the server ends; read then fails and the agent's process
+// group is stopped. A normal release writes a line first.
+const guardScript = `trap '' HUP INT TERM
+if read -r _; then exit 0; fi
+kill -s TERM -- "-$1" 2>/dev/null || exit 0
+sleep 1
+kill -s KILL -- "-$1" 2>/dev/null
+exit 0`
+
+// startGuard returns nil if the system has no usable /bin/sh; startup
+// reconciliation is then the only protection against a server crash.
+func startGuard(group int) (release func()) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	guard := exec.Command("/bin/sh", "-c", guardScript, "sh", strconv.Itoa(group))
+	guard.Env = []string{"PATH=/usr/bin:/bin"}
+	guard.Dir = "/"
+	guard.Stdin = reader
+	guard.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	err = guard.Start()
+	_ = reader.Close()
+	if err != nil {
+		_ = writer.Close()
+		return nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_, _ = writer.Write([]byte("done\n"))
+			_ = writer.Close()
+			go func() { _ = guard.Wait() }()
+		})
+	}
+}
 
 type unixProcessRuntime struct {
 	pipe func() (*os.File, *os.File, error)
@@ -55,20 +98,32 @@ func (r unixProcessRuntime) Start(spec processSpec) (runningProcess, error) {
 	cmd.Stderr = stderrWriter
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
-	var terminateRequested bool
+	var terminateRequested time.Time
 	var terminateMu sync.Mutex
+	var killTimer *time.Timer
 	terminate := func() error {
 		if cmd.Process == nil {
 			return os.ErrProcessDone
 		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		// The first request asks politely. SIGKILL follows after the grace, even
+		// if nobody asks again.
+		terminateMu.Lock()
+		defer terminateMu.Unlock()
+		signal := syscall.SIGTERM
+		if !terminateRequested.IsZero() {
+			if time.Since(terminateRequested) < unixTerminateGrace {
+				return nil
+			}
+			signal = syscall.SIGKILL
+		}
+		group := -cmd.Process.Pid
+		err := syscall.Kill(group, signal)
 		if errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
-		if err == nil {
-			terminateMu.Lock()
-			terminateRequested = true
-			terminateMu.Unlock()
+		if err == nil && terminateRequested.IsZero() {
+			terminateRequested = time.Now()
+			killTimer = time.AfterFunc(unixTerminateGrace, func() { _ = syscall.Kill(group, syscall.SIGKILL) })
 		}
 		return err
 	}
@@ -95,7 +150,16 @@ func (r unixProcessRuntime) Start(spec processSpec) (runningProcess, error) {
 	process := &unixRunningProcess{
 		cmd: cmd, pid: cmd.Process.Pid, stdout: stdoutReader, stderr: stderrReader,
 		rootExit: make(chan processExitResult, 1), rootDone: make(chan struct{}), terminate: terminate,
-		terminationRequested: func() bool { terminateMu.Lock(); defer terminateMu.Unlock(); return terminateRequested },
+		terminationRequested: func() bool { terminateMu.Lock(); defer terminateMu.Unlock(); return !terminateRequested.IsZero() },
+		releaseGuard:         startGuard(cmd.Process.Pid),
+		// The group is gone, so its number may be reused: never signal it again.
+		stopEscalation: func() {
+			terminateMu.Lock()
+			defer terminateMu.Unlock()
+			if killTimer != nil {
+				killTimer.Stop()
+			}
+		},
 	}
 	go func() {
 		waitErr := cmd.Wait()
@@ -120,6 +184,8 @@ type unixRunningProcess struct {
 	rootDone             chan struct{}
 	terminate            func() error
 	terminationRequested func() bool
+	releaseGuard         func()
+	stopEscalation       func()
 	closeOnce            sync.Once
 	closeErr             error
 }
@@ -142,6 +208,10 @@ func (p *unixRunningProcess) WaitForTreeCleanup(ctx context.Context) processClea
 	for {
 		err := syscall.Kill(-p.pid, 0)
 		if errors.Is(err, syscall.ESRCH) {
+			p.stopEscalation()
+			if p.releaseGuard != nil {
+				p.releaseGuard()
+			}
 			result.Confirmed = true
 			result.TerminationRequested = p.terminationRequested()
 			return result

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 type ClientConfig struct {
@@ -257,7 +258,7 @@ func (c *Client) Cancel(ctx context.Context, id SessionID) error {
 	return c.transport.Notify(ctx, "session/cancel", map[string]SessionID{"sessionId": id})
 }
 
-func (c *Client) onUpdate(_ context.Context, raw json.RawMessage) error {
+func (c *Client) onUpdate(ctx context.Context, raw json.RawMessage) error {
 	var update SessionUpdate
 	if decodeObject(raw, &update) != nil || strings.TrimSpace(string(update.SessionID)) == "" {
 		return fmt.Errorf("%w: session/update", ErrProtocol)
@@ -281,6 +282,15 @@ func (c *Client) onUpdate(_ context.Context, raw json.RawMessage) error {
 	case c.updates <- update:
 		return nil
 	default:
+	}
+	timer := time.NewTimer(c.transport.config.StallTimeout)
+	defer timer.Stop()
+	select {
+	case c.updates <- update:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
 		return fmt.Errorf("%w: session updates", ErrBackpressure)
 	}
 }

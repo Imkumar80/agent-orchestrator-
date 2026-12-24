@@ -72,6 +72,21 @@ type ProviderFailureReason interface {
 	ProviderFailureReason() string
 }
 
+// ProviderForcedStop is an optional error capability for an execution whose
+// agent ignored a cancellation request, so its processes were terminated and
+// confirmed gone.
+type ProviderForcedStop interface {
+	error
+	ForcedStop() bool
+}
+
+// AgentExecutionReleaser is an optional capability for providers that keep state
+// for ended executions. After Release it may drop that state at any time, so it
+// stays bounded; an active execution is left alone.
+type AgentExecutionReleaser interface {
+	Release(session SessionRef)
+}
+
 // AgentUsageReporter is an optional capability for providers that report token
 // usage. It is read after Wait returns, and may be read earlier for the usage so
 // far; false means no usage is known.

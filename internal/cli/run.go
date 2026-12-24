@@ -16,6 +16,7 @@ import (
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/codecontext"
+	"github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
@@ -24,7 +25,11 @@ const runUsage = "usage: agent-orchestrator run --description TEXT [--provider N
 // maxFailureBytes limits how much test output is sent back to the agent.
 const maxFailureBytes = 4000
 
-var runPollInterval = 500 * time.Millisecond
+var (
+	runPollInterval = 500 * time.Millisecond
+	// runPollPatience is how long the server may fail to report on a session.
+	runPollPatience = 30 * time.Second
+)
 
 // testPath matches common names of test files and directories.
 var testPath = regexp.MustCompile(`(^|[/._-])([Tt]ests?|[Ss]pecs?|testdata|__tests__|conftest)([/._-]|$)|[a-z0-9](Tests?|Spec)\.`)
@@ -38,6 +43,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	fs.Usage = func() {
 		fmt.Fprintln(r.Out, runUsage)
 		fmt.Fprintln(r.Out, "Run a task in a separate git worktree, then test the result. Nothing is merged.")
+		fmt.Fprintln(r.Out, "TEST_COMMAND runs the agent's code with your own permissions, outside any sandbox.")
 	}
 	description := fs.String("description", "", "task description")
 	provider := fs.String("provider", "codex", "agent provider")
@@ -92,7 +98,11 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if err != nil {
 		return err
 	}
-	worktree := filepath.Join(cache, "agent-orchestrator", "worktrees", string(id))
+	worktrees, err := config.WorktreeRoot()
+	if err != nil {
+		return err
+	}
+	worktree := filepath.Join(worktrees, string(id))
 	branch := "agent/" + string(id)
 	if err := os.MkdirAll(filepath.Dir(worktree), 0o700); err != nil {
 		return err
@@ -134,8 +144,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		task.CreatedAt = time.Now().UTC()
 		response, err := c.CreateTask(ctx, task)
 		if err != nil {
-			// The request may have started an agent before failing, so keep the worktree.
-			return fmt.Errorf("start attempt %d (worktree kept at %s): %w", attempt, worktree, err)
+			return fmt.Errorf("start attempt %d (worktree kept at %s): %w", attempt, worktree, startFailure(ctx, c, task.ID, err))
 		}
 		label := string(name)
 		if task.Model != "" {
@@ -182,6 +191,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if changed == "" {
 			failure = errors.New("the agent changed nothing; tests were not run")
 			break
+		}
+		if attempt == 1 {
+			fmt.Fprintln(r.Err, "note: the test command runs the agent's code with your permissions, outside any sandbox")
 		}
 		fmt.Fprintf(r.Out, "Testing: %s\n", strings.Join(test, " "))
 		var output bytes.Buffer
@@ -304,6 +316,26 @@ func usageText(u domain.TokenUsage) string {
 	return fmt.Sprintf("%d (new input %d, cached input %d, output %d)", u.Total(), u.InputTokens-u.CachedInputTokens, u.CachedInputTokens, u.OutputTokens)
 }
 
+// startFailure explains a task that could not be started. If the server did not
+// answer, an agent may be running for it, so that is stopped first.
+func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err error) error {
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	var answered *client.APIError
+	if !errors.As(err, &answered) {
+		if stopErr := c.StopTask(stopCtx, id); stopErr != nil {
+			return fmt.Errorf("%w (could not confirm that no agent is running for %s: %v)", err, id, stopErr)
+		}
+		return err
+	}
+	if answered.SessionID != "" {
+		if session, getErr := c.GetSession(stopCtx, answered.SessionID); getErr == nil && session.Error != nil {
+			return fmt.Errorf("%w: %s", err, session.Error.Message)
+		}
+	}
+	return err
+}
+
 // waitForSession polls until the session ends. Cancelling the command also
 // cancels the session, so an agent is not left spending tokens unattended. A
 // positive limit cancels the session once its reported tokens reach it. The
@@ -311,12 +343,27 @@ func usageText(u domain.TokenUsage) string {
 func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID, limit int64) (session domain.Session, stopped, live bool, err error) {
 	ticker := time.NewTicker(runPollInterval)
 	defer ticker.Stop()
+	var failingSince time.Time
 	for {
 		session, err = c.GetSession(ctx, id)
 		if err == nil && session.Status.Terminal() {
 			return session, stopped, live, nil
 		}
-		if err != nil && ctx.Err() == nil {
+		var answered *client.APIError
+		switch {
+		case err == nil || ctx.Err() != nil:
+			failingSince = time.Time{}
+		case errors.As(err, &answered) && answered.Status < 500:
+			return session, stopped, live, err
+		case failingSince.IsZero():
+			failingSince = time.Now()
+		case time.Since(failingSince) > runPollPatience:
+			// Nobody would enforce the budget any more, so try to stop the agent.
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if _, stopErr := c.CancelSession(stopCtx, id); stopErr != nil {
+				return session, stopped, live, fmt.Errorf("session %s may still be running: %w", id, err)
+			}
 			return session, stopped, live, err
 		}
 		if err == nil && session.Usage != nil {

@@ -55,7 +55,9 @@ type Config struct {
 	DrainTimeout      time.Duration
 	EventTimeout      time.Duration
 	Buffer            int
-	CaptureStderr     bool // Opt-in trusted diagnostics, never events or logs.
+	MaxMessageBytes   int      // Largest protocol message; zero selects the default.
+	PassEnvironment   []string // Secret-looking server variables the agent may see.
+	CaptureStderr     bool     // Opt-in trusted diagnostics, never events or logs.
 	PermissionPolicy  PermissionPolicy
 	PermissionHandler PermissionHandler
 	AuthMethodID      string             // Explicit selection only; empty does not authenticate.
@@ -115,7 +117,7 @@ func validateConfig(c Config) (Config, error) {
 	for _, item := range []struct {
 		value    *time.Duration
 		fallback time.Duration
-	}{{&c.StartupTimeout, 30 * time.Second}, {&c.ShutdownTimeout, 2 * time.Second}, {&c.DrainTimeout, 2 * time.Second}, {&c.EventTimeout, time.Second}} {
+	}{{&c.StartupTimeout, 2 * time.Minute}, {&c.ShutdownTimeout, 2 * time.Second}, {&c.DrainTimeout, 2 * time.Second}, {&c.EventTimeout, time.Second}} {
 		if *item.value == 0 {
 			*item.value = item.fallback
 		}
@@ -128,6 +130,9 @@ func validateConfig(c Config) (Config, error) {
 	}
 	if c.Buffer < 1 || c.Buffer > 4096 {
 		return c, errors.New("ACP buffer must be between 1 and 4096")
+	}
+	if c.MaxMessageBytes == 0 {
+		c.MaxMessageBytes = protocol.DefaultMaxFrameBytes
 	}
 	if c.PermissionPolicy == "" {
 		c.PermissionPolicy = DenyPermissions

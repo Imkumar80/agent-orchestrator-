@@ -4,7 +4,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,13 @@ const (
 	EnvShutdownTimeout           = "ORCHESTRATOR_SHUTDOWN_TIMEOUT"
 	EnvMemoryEnabled             = "ORCHESTRATOR_MEMORY_ENABLED"
 	EnvMemoryContextBytes        = "ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES"
+	EnvAPIToken                  = "ORCHESTRATOR_API_TOKEN"
+	EnvMaxActiveTasks            = "ORCHESTRATOR_MAX_ACTIVE_TASKS"
+	EnvMaxMessageBytes           = "ORCHESTRATOR_MAX_MESSAGE_BYTES"
+	EnvAgentEnvironment          = "ORCHESTRATOR_AGENT_ENV"
+	DefaultMaxActiveTasks        = 32
+	DefaultMaxMessageBytes       = 8 << 20
+	minAPITokenLength            = 32
 	DefaultHTTPAddress           = "127.0.0.1:8080"
 	DefaultDatabasePath          = "./data/orchestrator.db"
 	DefaultEnabledAgents         = "codex"
@@ -42,6 +51,29 @@ type Config struct {
 	ACPProviders          []ACPProcess
 	Workspace             string
 	ProviderProfiles      []ProviderProfile
+	APIToken              string
+	MaxActiveTasks        int
+	MaxMessageBytes       int
+	AgentEnvironment      []string // Secret-looking variables agents may see.
+}
+
+// IsLoopback reports whether a listen address only accepts local connections.
+func IsLoopback(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback()
+}
+
+// WorktreeRoot is where the run command creates its git worktrees.
+func WorktreeRoot() (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "agent-orchestrator", "worktrees"), nil
 }
 
 // Load reads configuration from the process environment.
@@ -82,6 +114,32 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if config.HTTPAddress == "" {
 		return Config{}, fmt.Errorf("%s must not be empty", EnvHTTPAddress)
+	}
+	config.APIToken = get(EnvAPIToken, "")
+	if config.APIToken != "" && len(config.APIToken) < minAPITokenLength {
+		return Config{}, fmt.Errorf("%s must have at least %d characters", EnvAPIToken, minAPITokenLength)
+	}
+	if config.APIToken == "" && !IsLoopback(config.HTTPAddress) {
+		return Config{}, fmt.Errorf("%s %q accepts connections from other computers, which could then run commands here; use a loopback address or set %s", EnvHTTPAddress, config.HTTPAddress, EnvAPIToken)
+	}
+	for _, name := range strings.Split(get(EnvAgentEnvironment, ""), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			config.AgentEnvironment = append(config.AgentEnvironment, name)
+		}
+	}
+	for _, item := range []struct {
+		key                string
+		target             *int
+		fallback, min, max int
+	}{
+		{EnvMaxActiveTasks, &config.MaxActiveTasks, DefaultMaxActiveTasks, 1, 1000},
+		{EnvMaxMessageBytes, &config.MaxMessageBytes, DefaultMaxMessageBytes, 64 << 10, 64 << 20},
+	} {
+		value, err := strconv.Atoi(get(item.key, strconv.Itoa(item.fallback)))
+		if err != nil || value < item.min || value > item.max {
+			return Config{}, fmt.Errorf("%s must be between %d and %d", item.key, item.min, item.max)
+		}
+		*item.target = value
 	}
 	if config.SQLitePath == "" {
 		return Config{}, fmt.Errorf("%s must not be empty", EnvDatabasePath)

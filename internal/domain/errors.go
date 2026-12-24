@@ -6,7 +6,11 @@ import (
 )
 
 var (
-	ErrInvalidTask         = errors.New("invalid task")
+	ErrInvalidTask = errors.New("invalid task")
+	// ErrTaskConflict means a task ID was already used for a different request.
+	ErrTaskConflict = errors.New("task ID was already used for a different request")
+	// ErrTooManyTasks means the server runs as many agents as it is allowed to.
+	ErrTooManyTasks        = errors.New("too many active tasks")
 	ErrInvalidSession      = errors.New("invalid session")
 	ErrInvalidAgentEvent   = errors.New("invalid agent event")
 	ErrInvalidTransition   = errors.New("invalid session state transition")

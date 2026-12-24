@@ -37,6 +37,7 @@ var (
 var _ ports.SessionRepository = (*Repository)(nil)
 var _ ports.SessionLister = (*Repository)(nil)
 var _ ports.StartupLeaseStore = (*Repository)(nil)
+var _ ports.TaskSessionStore = (*Repository)(nil)
 
 // Config contains settings for one local SQLite database.
 type Config struct {
@@ -209,6 +210,59 @@ ON CONFLICT(id) DO NOTHING`, args...)
 	return nil
 }
 
+// CreateForTask creates the task's session in one statement, so SQLite's single
+// writer decides between simultaneous requests for the same task.
+func (r *Repository) CreateForTask(ctx context.Context, session domain.Session, requestHash string) (domain.Session, bool, error) {
+	if err := r.check(ctx); err != nil {
+		return domain.Session{}, false, err
+	}
+	if err := session.Validate(); err != nil {
+		return domain.Session{}, false, fmt.Errorf("validate session before SQLite create: %w", err)
+	}
+	result, err := r.db.ExecContext(ctx, `
+INSERT INTO sessions (
+    id, task_id, provider, native_provider_session_id, status,
+    created_at, updated_at, error_code, error_message, usage_json, request_hash
+) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE task_id = ?)`, append(sessionArgs(session), requestHash, string(session.TaskID))...)
+	if err != nil {
+		return domain.Session{}, false, fmt.Errorf("create SQLite session for task %q: %w", session.TaskID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return domain.Session{}, false, fmt.Errorf("check SQLite session create for task %q: %w", session.TaskID, err)
+	}
+	if rows != 0 {
+		return session, true, nil
+	}
+	existing, found, err := r.SessionForTask(ctx, session.TaskID, requestHash)
+	if err == nil && !found {
+		err = fmt.Errorf("session of task %q disappeared", session.TaskID)
+	}
+	return existing, false, err
+}
+
+// SessionForTask returns the session created for a task. Databases from before
+// request hashes may hold several; the first one is returned.
+func (r *Repository) SessionForTask(ctx context.Context, id domain.TaskID, requestHash string) (domain.Session, bool, error) {
+	if err := r.check(ctx); err != nil {
+		return domain.Session{}, false, err
+	}
+	var sessionID, storedHash string
+	err := r.db.QueryRowContext(ctx, `SELECT id, request_hash FROM sessions WHERE task_id = ? ORDER BY created_at, id LIMIT 1`, string(id)).Scan(&sessionID, &storedHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Session{}, false, nil
+	}
+	if err != nil {
+		return domain.Session{}, false, fmt.Errorf("find SQLite session for task %q: %w", id, err)
+	}
+	if storedHash != requestHash {
+		return domain.Session{}, false, fmt.Errorf("%w: %q", domain.ErrTaskConflict, id)
+	}
+	session, err := r.Get(ctx, domain.SessionID(sessionID))
+	return session, err == nil, err
+}
+
 // Get loads and validates a session. Missing IDs wrap domain.ErrSessionNotFound.
 func (r *Repository) Get(ctx context.Context, id domain.SessionID) (domain.Session, error) {
 	if err := r.check(ctx); err != nil {
@@ -238,15 +292,12 @@ func (r *Repository) SaveMemoryTrace(ctx context.Context, sessionID domain.Sessi
 	if err := r.check(ctx); err != nil {
 		return err
 	}
-	if _, err := r.db.ExecContext(ctx, `INSERT INTO session_memory_trace(session_id, trace_json, created_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET trace_json=excluded.trace_json, created_at=excluded.created_at`, string(sessionID), "{}", formatTime(time.Now().UTC())); err != nil {
-		return fmt.Errorf("save SQLite session memory trace %q: %w", sessionID, err)
-	}
 	raw, err := json.Marshal(trace)
 	if err != nil {
 		return fmt.Errorf("serialize session memory trace: %w", err)
 	}
-	if _, err := r.db.ExecContext(ctx, `UPDATE session_memory_trace SET trace_json=? WHERE session_id=?`, string(raw), string(sessionID)); err != nil {
-		return fmt.Errorf("update SQLite session memory trace %q: %w", sessionID, err)
+	if _, err := r.db.ExecContext(ctx, `INSERT INTO session_memory_trace(session_id, trace_json, created_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET trace_json=excluded.trace_json, created_at=excluded.created_at`, string(sessionID), string(raw), formatTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("save SQLite session memory trace %q: %w", sessionID, err)
 	}
 	return nil
 }
@@ -322,9 +373,17 @@ func (r *Repository) AcquireStartupLease(ctx context.Context, owner string, now,
 	return r.writeLease(ctx, `INSERT INTO daemon_lease(singleton, owner_id, expires_at) VALUES (1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET owner_id=excluded.owner_id, expires_at=excluded.expires_at WHERE daemon_lease.expires_at <= ? OR daemon_lease.owner_id = ?`, owner, expires, now, owner)
 }
 
-// RenewStartupLease extends a lease only while this owner still holds it.
-func (r *Repository) RenewStartupLease(ctx context.Context, owner string, now, expires time.Time) (bool, error) {
-	return r.writeLease(ctx, `UPDATE daemon_lease SET expires_at=? WHERE singleton=1 AND owner_id=? AND expires_at > ?`, expires, owner, now)
+// TakeOverStartupLease claims the lease of an owner that held the database lock,
+// whatever its expiry. The caller must hold that lock now: this proves that the
+// recorded owner is gone. Owners without lockOwnerPrefix never took the lock.
+func (r *Repository) TakeOverStartupLease(ctx context.Context, owner string, now, expires time.Time) (bool, error) {
+	return r.writeLease(ctx, `INSERT INTO daemon_lease(singleton, owner_id, expires_at) VALUES (1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET owner_id=excluded.owner_id, expires_at=excluded.expires_at WHERE daemon_lease.expires_at <= ? OR substr(daemon_lease.owner_id, 1, ?) = ?`, owner, expires, now, len(LockOwnerPrefix), LockOwnerPrefix)
+}
+
+// RenewStartupLease extends a lease while this owner is still recorded. An
+// expired lease that nobody else claimed, as after a system sleep, is still held.
+func (r *Repository) RenewStartupLease(ctx context.Context, owner string, _, expires time.Time) (bool, error) {
+	return r.writeLease(ctx, `UPDATE daemon_lease SET expires_at=? WHERE singleton=1 AND owner_id=?`, expires, owner)
 }
 
 // ReleaseStartupLease releases only the lease belonging to owner.

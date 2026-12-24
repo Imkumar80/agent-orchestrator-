@@ -22,9 +22,26 @@ import (
 
 const DefaultBaseURL = "http://127.0.0.1:8080"
 
+// requestTimeout is how long an ordinary request may take to be answered.
+const requestTimeout = 10 * time.Second
+
+// Client has two HTTP clients, because starting or stopping an agent takes as
+// long as the agent needs, while other requests should be answered at once.
 type Client struct {
-	base string
-	http *http.Client
+	base  string
+	token string
+	http  *http.Client
+	slow  *http.Client
+}
+
+// SetToken sends the API token with every request.
+func (c *Client) SetToken(token string) { c.token = strings.TrimSpace(token) }
+
+func (c *Client) do(client *http.Client, req *http.Request) (*http.Response, error) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	return client.Do(req)
 }
 
 func (c *Client) BaseURL() string {
@@ -45,6 +62,7 @@ func NewTaskID() (domain.TaskID, error) {
 type APIError struct {
 	Status        int
 	Code, Message string
+	SessionID     domain.SessionID // The session that failed to start, if any.
 }
 
 func (e *APIError) Error() string {
@@ -65,11 +83,16 @@ func New(base string) (*Client, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	transport.ResponseHeaderTimeout = 10 * time.Second
-	return &Client{base: base, http: &http.Client{Transport: transport}}, nil
+	slow := transport.Clone()
+	transport.ResponseHeaderTimeout = requestTimeout
+	return &Client{base: base, http: &http.Client{Transport: transport}, slow: &http.Client{Transport: slow}}, nil
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any, target any) error {
+	return c.send(ctx, c.http, method, path, body, target)
+}
+
+func (c *Client) send(ctx context.Context, client *http.Client, method, path string, body any, target any) error {
 	var input io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -85,7 +108,7 @@ func (c *Client) request(ctx context.Context, method, path string, body any, tar
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.do(client, req)
 	if err != nil {
 		return fmt.Errorf("request %s %s: %w", method, path, err)
 	}
@@ -93,12 +116,13 @@ func (c *Client) request(ctx context.Context, method, path string, body any, tar
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var envelope struct {
 			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Code      string           `json:"code"`
+				Message   string           `json:"message"`
+				SessionID domain.SessionID `json:"session_id"`
 			} `json:"error"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&envelope)
-		return &APIError{Status: resp.StatusCode, Code: envelope.Error.Code, Message: envelope.Error.Message}
+		return &APIError{Status: resp.StatusCode, Code: envelope.Error.Code, Message: envelope.Error.Message, SessionID: envelope.Error.SessionID}
 	}
 	if target == nil {
 		_, err = io.Copy(io.Discard, resp.Body)
@@ -171,11 +195,49 @@ type MemoryResultsResponse struct {
 	Results []memory.Result `json:"results"`
 }
 
+// CreateTask waits until the agent has started, however long that takes; use ctx
+// to give up. If the connection fails, the request is repeated with the same task
+// ID: the server then returns the session it already created, if any. After an
+// error that is not an APIError, the task may still be running; see StopTask.
 func (c *Client) CreateTask(ctx context.Context, task domain.Task) (TaskResponse, error) {
 	var out TaskResponse
 	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory, "context": task.Context, "model": task.Model, "continue_session_id": task.ContinueSessionID}}
-	err := c.request(ctx, http.MethodPost, "/api/v1/tasks", body, &out)
-	return out, err
+	for attempt := 1; ; attempt++ {
+		err := c.send(ctx, c.slow, http.MethodPost, "/api/v1/tasks", body, &out)
+		var answered *APIError
+		if err == nil || errors.As(err, &answered) || task.ID == "" || attempt == 3 {
+			return out, err
+		}
+		select {
+		case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+		case <-ctx.Done():
+			return out, err
+		}
+	}
+}
+
+// StopTask cancels the session of a task whose creation was interrupted. It
+// looks for a few seconds, because the request may still be on its way.
+func (c *Client) StopTask(ctx context.Context, id domain.TaskID) error {
+	for attempt := 1; ; attempt++ {
+		var out SessionsResponse
+		err := c.request(ctx, http.MethodGet, "/api/v1/sessions?task_id="+url.QueryEscape(string(id)), nil, &out)
+		if err != nil {
+			return err
+		}
+		if len(out.Sessions) > 0 {
+			_, err := c.CancelSession(ctx, out.Sessions[0].ID)
+			return err
+		}
+		if attempt == 10 {
+			return nil // The server never received the task.
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 func (c *Client) GetSession(ctx context.Context, id domain.SessionID) (domain.Session, error) {
 	var out SessionResponse
@@ -184,7 +246,7 @@ func (c *Client) GetSession(ctx context.Context, id domain.SessionID) (domain.Se
 }
 func (c *Client) CancelSession(ctx context.Context, id domain.SessionID) (CancelResponse, error) {
 	var out CancelResponse
-	err := c.request(ctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(string(id))+"/cancel", nil, &out)
+	err := c.send(ctx, c.slow, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(string(id))+"/cancel", nil, &out)
 	return out, err
 }
 func (c *Client) ListSessions(ctx context.Context) ([]domain.Session, error) {
@@ -239,7 +301,7 @@ func (c *Client) StreamEvents(ctx context.Context, id domain.SessionID, consume 
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	resp, err := c.http.Do(req)
+	resp, err := c.do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("connect event stream: %w", err)
 	}

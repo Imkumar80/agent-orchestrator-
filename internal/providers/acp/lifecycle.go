@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 )
 
 type turnResult struct {
@@ -32,13 +34,68 @@ func (e *StopError) Unwrap() error { return ErrExecutionFailed }
 // context.Canceled is the provider port's confirmed-interruption signal, not a
 // generic diagnostic. Preserve Is/As for other causes without letting cancelled
 // protocol/event workers misclassify a failed execution in the session manager.
-type executionFailure struct{ cause error }
+type executionFailure struct {
+	cause  error
+	reason string
+	forced bool
+}
+
+func (e *executionFailure) ProviderFailureReason() string { return e.reason }
+func (e *executionFailure) ForcedStop() bool              { return e.forced }
 
 func (e *executionFailure) Error() string { return e.cause.Error() }
 func (e *executionFailure) Is(target error) bool {
 	return target != context.Canceled && errors.Is(e.cause, target)
 }
 func (e *executionFailure) As(target any) bool { return errors.As(e.cause, target) }
+
+type reasonedError struct {
+	error
+	reason string
+}
+
+func (e *reasonedError) Unwrap() error                 { return e.error }
+func (e *reasonedError) ProviderFailureReason() string { return e.reason }
+
+const forcedStopCode = "forced_stop_without_protocol_confirmation"
+
+// failureReason describes a failure for people. The only agent text it uses is
+// the message of an RPC error; the session manager redacts and bounds it.
+func failureReason(err error, stop protocol.StopReason) string {
+	method := ""
+	var call *protocol.CallError
+	if errors.As(err, &call) {
+		method = " during " + call.Method
+	}
+	var rpc *protocol.RPCError
+	var coded *Failure
+	errors.As(err, &coded)
+	switch {
+	case errors.As(err, &rpc):
+		return fmt.Sprintf("the agent returned error %d%s: %s", rpc.Code, method, rpc.Message)
+	case errors.Is(err, protocol.ErrModelUnavailable):
+		return "the agent does not offer the requested model"
+	case errors.Is(err, protocol.ErrVersionMismatch):
+		return "the agent does not support ACP version 1"
+	case errors.Is(err, protocol.ErrFrameTooLarge):
+		return "an agent message exceeded the configured size limit"
+	case errors.Is(err, protocol.ErrBackpressure):
+		return "agent output could not be processed in time"
+	case errors.Is(err, protocol.ErrProtocol):
+		return "the agent sent an invalid protocol message" + method
+	case coded != nil && coded.Code == forcedStopCode:
+		return "the agent ignored the cancellation request, so its process was terminated"
+	case coded != nil && coded.Code == "root_exited_without_prompt_result", errors.Is(err, io.EOF), errors.Is(err, os.ErrClosed):
+		return "the agent process ended before finishing" + method
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the agent did not respond in time" + method
+	case stop != "":
+		return fmt.Sprintf("the agent stopped its turn early (%s)", stop)
+	case coded != nil:
+		return strings.ReplaceAll(coded.Code, "_", " ")
+	}
+	return "the agent failed" + method
+}
 
 // Send is the blocking one-turn execution path, also used by Start for the
 // initial task. A concurrent foreground prompt or terminal execution is rejected.
@@ -129,7 +186,7 @@ func (p *Provider) Send(ctx context.Context, ref ports.SessionRef, input ports.A
 		case <-deadline:
 			forced = true
 			cancelPrompt()
-			p.finalize(r, protocol.PromptResult{}, failure("forced_stop_without_protocol_confirmation", ErrExecutionFailed), true)
+			p.finalize(r, protocol.PromptResult{}, failure(forcedStopCode, ErrExecutionFailed), true)
 			return p.Wait(context.Background(), ref)
 		case <-ctx.Done():
 			r.requestStop()
@@ -300,7 +357,15 @@ func (p *Provider) finalize(r *execution, result protocol.PromptResult, promptEr
 		}
 		r.mu.Lock()
 		if outcome != nil && outcome != context.Canceled {
-			outcome = &executionFailure{cause: outcome}
+			var coded *Failure
+			reason := failureReason(errors.Join(promptErr, fault), result.StopReason)
+			if r.root.HasExitCode && !r.cleanup.TerminationRequested && r.root.ExitCode != 0 {
+				reason += fmt.Sprintf(" (exit status %d)", r.root.ExitCode)
+			}
+			outcome = &executionFailure{
+				cause: outcome, reason: reason,
+				forced: errors.As(promptErr, &coded) && coded.Code == forcedStopCode && fault == nil && rootKnown && cleanupConfirmed,
+			}
 		}
 		r.result = outcome
 		r.finished = true
@@ -368,6 +433,14 @@ func (p *Provider) consume(r *execution) {
 				diagnostics = nil
 				continue
 			}
+			var stray *protocol.StrayOutputError
+			if errors.As(diagnostic, &stray) {
+				payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": "non_protocol_output", "bytes": stray.Bytes, "data": stray.Text})
+				if err := p.publish(r, "provider.output", payload, false); err != nil {
+					r.fail(err)
+				}
+				continue
+			}
 			r.fail(failure("protocol_diagnostic", diagnostic))
 		case update, ok := <-updates:
 			if !ok {
@@ -382,14 +455,19 @@ func (p *Provider) consume(r *execution) {
 					}
 				}
 			}
-			select {
-			case <-r.nativeReady:
-			case <-r.eventCtx.Done():
-				return
+			// A load replays its history before it replies, so its updates cannot
+			// wait for the reply; the identity is already known.
+			native := string(p.config.LoadSessionID)
+			if native == "" {
+				select {
+				case <-r.nativeReady:
+				case <-r.eventCtx.Done():
+					return
+				}
+				r.mu.Lock()
+				native = r.ref.NativeProviderSessionID
+				r.mu.Unlock()
 			}
-			r.mu.Lock()
-			native := r.ref.NativeProviderSessionID
-			r.mu.Unlock()
 			if string(update.SessionID) != native {
 				r.fail(failure("unexpected_native_session_update", protocol.ErrSessionUnknown))
 				continue
@@ -404,6 +482,7 @@ func (p *Provider) consume(r *execution) {
 				continue
 			}
 			payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": update.Kind, "data": sanitize(value)})
+			payload = providers.BoundOutput("stdout", update.Kind, payload)
 			if err := p.publish(r, "provider.output", payload, false); err != nil {
 				r.fail(err)
 			}

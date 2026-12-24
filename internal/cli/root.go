@@ -113,6 +113,9 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if token, ok := r.LookupEnv(config.EnvAPIToken); ok {
+		apiClient.SetToken(token)
+	}
 	switch args[0] {
 	case "start":
 		return r.start(ctx, apiClient, server, args[1:])
@@ -239,7 +242,7 @@ func (r Runner) task(ctx context.Context, c *client.Client, args []string) error
 	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: abs, CreatedAt: time.Now().UTC()}
 	resp, err := c.CreateTask(ctx, task)
 	if err != nil {
-		return err
+		return startFailure(ctx, c, task.ID, err)
 	}
 	if *jsonOutput {
 		return writeJSON(r.Out, resp)
