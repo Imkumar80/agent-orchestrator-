@@ -69,6 +69,7 @@ func TestCodexFakeCLI(t *testing.T) {
 		"prompt": string(prompt),
 		"cwd":    workingDirectory,
 		"env":    os.Getenv("CODEX_AUDIT_SENTINEL"),
+		"gocache": os.Getenv("GOCACHE"),
 	})
 	fmt.Fprintln(os.Stdout, string(payload))
 	fmt.Fprintln(os.Stderr, "fake codex diagnostic")
@@ -1854,4 +1855,55 @@ func TestUsageFollowsSessionFileWhileRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("after interruption", 220)
+}
+
+func TestSandboxedAgentGetsWritableGoCache(t *testing.T) {
+	for _, test := range []struct {
+		name, sandbox, option string
+		resume                *ports.Continuation
+	}{
+		{"new session", "workspace-write", "--add-dir", nil},
+		{"continued session", "workspace-write", "sandbox_workspace_write.writable_roots=", &ports.Continuation{NativeProviderSessionID: "native-thread-test"}},
+		{"read-only sandbox", "read-only", "", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cache := filepath.Join(t.TempDir(), "agent", "go-build")
+			provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0], Sandbox: test.sandbox, GoCache: cache})
+			ref, err := provider.Start(context.Background(), ports.StartRequest{SessionID: "cache", Task: taskFor(t, "cache"), Continue: test.resume})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := provider.Subscribe(context.Background(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.Wait(context.Background(), ref); err != nil {
+				t.Fatal(err)
+			}
+			var seen struct {
+				Data struct {
+					Args    []string `json:"args"`
+					GoCache string   `json:"gocache"`
+				} `json:"data"`
+			}
+			for event := range events {
+				if strings.Contains(string(event.Payload), `"gocache"`) {
+					if err := json.Unmarshal(event.Payload, &seen); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			args := strings.Join(seen.Data.Args, " ")
+			_, statErr := os.Stat(cache)
+			if test.option == "" {
+				if seen.Data.GoCache == cache || statErr == nil || strings.Contains(args, "go-build") {
+					t.Fatalf("read-only agent was given a cache: %s", args)
+				}
+				return
+			}
+			if seen.Data.GoCache != cache || statErr != nil || !strings.Contains(args, test.option) || !strings.Contains(args, "go-build") {
+				t.Fatalf("GOCACHE = %q, args = %s, %v", seen.Data.GoCache, args, statErr)
+			}
+		})
+	}
 }

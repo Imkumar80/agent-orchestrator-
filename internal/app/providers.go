@@ -2,6 +2,8 @@ package app
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
@@ -15,7 +17,7 @@ import (
 func configuredProvider(cfg config.Config, name domain.AgentProvider, publisher ports.EventPublisher) (ports.AgentProvider, error) {
 	c := cfg.ACPDefinition(name)
 	if c == nil && name == domain.ProviderCodex {
-		return codex.NewProvider(codex.Config{ExecutablePath: cfg.CodexExecutable, Model: cfg.CodexModel, Publisher: publisher})
+		return codex.NewProvider(codex.Config{ExecutablePath: cfg.CodexExecutable, Model: cfg.CodexModel, GoCache: agentGoCache(), Publisher: publisher})
 	}
 	if c == nil {
 		return nil, fmt.Errorf("provider %q is enabled but no adapter is configured", name)
@@ -31,4 +33,14 @@ func configuredProvider(cfg config.Config, name domain.AgentProvider, publisher 
 		}
 	}
 	return acpprovider.NewProvider(acpprovider.Config{Name: name, Executable: c.Executable, Args: c.Args, Directory: c.Directory, Environment: c.Environment, StartupTimeout: durations[0], ShutdownTimeout: durations[1], DrainTimeout: durations[2], EventTimeout: durations[3], Buffer: c.Buffer, AuthMethodID: c.AuthMethodID, LoadSessionID: protocol.SessionID(c.LoadSessionID), Model: c.Model, Publisher: publisher})
+}
+
+// agentGoCache is shared by all agent runs and separate from the user's cache.
+// An empty result leaves the agent's Go settings unchanged.
+func agentGoCache() string {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(cache, "agent-orchestrator", "agent-cache", "go-build")
 }

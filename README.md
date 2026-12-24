@@ -308,6 +308,10 @@ three attempts. Optional flags, placed before `--`:
 | `--strong-model NAME` | Model for the last attempt. |
 | `--budget TOKENS` | Stop the agent once this many tokens are used, cached input included. Usage is known only after each model call, so the total can go over by a call or two. The unfinished work is kept but not tested. Agents that report tokens only at the end, currently all ACP agents, are checked between attempts instead, with a warning. |
 
+Codex runs in a sandbox that cannot write to your Go build cache, so it gets its own,
+shared by all runs, in `agent-orchestrator/agent-cache` under your user cache directory.
+It is safe to delete when no agent is running.
+
 It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
 error unless the tests pass. Your checkout is not changed and nothing is committed
 or merged. The agent starts from the last commit, so commit your work first. A

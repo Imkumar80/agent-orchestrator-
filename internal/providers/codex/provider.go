@@ -56,6 +56,9 @@ type Config struct {
 	Publisher      ports.EventPublisher
 	EventBuffer    int
 	StartupTimeout time.Duration
+	// GoCache is a Go build cache the sandbox may write to. The sandbox cannot
+	// write to the user's own cache, which makes `go test` fail for the agent.
+	GoCache string
 }
 
 // Provider runs one non-interactive Codex CLI execution per orchestrator session.
@@ -316,13 +319,31 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		}
 		p.mu.Unlock()
 	}
+	goCache := p.config.GoCache
+	if p.config.Sandbox != "workspace-write" {
+		goCache = ""
+	}
+	var environment []string // nil inherits the server's environment.
+	if goCache != "" {
+		if err := os.MkdirAll(goCache, 0o700); err != nil {
+			rollback()
+			return ports.SessionRef{}, fmt.Errorf("create agent Go build cache: %w", err)
+		}
+		environment = append(os.Environ(), "GOCACHE="+goCache)
+	}
 	args := append([]string(nil), p.commandArgs...)
 	if request.Continue != nil {
 		// `exec resume` has no --cd or --sandbox; the process directory and a
 		// config override set them instead.
 		args = append(args, "exec", "resume", "--json", "--config", fmt.Sprintf("sandbox_mode=%q", p.config.Sandbox))
+		if goCache != "" {
+			args = append(args, "--config", fmt.Sprintf("sandbox_workspace_write.writable_roots=[%q]", goCache))
+		}
 	} else {
 		args = append(args, "exec", "--json", "--cd", request.Task.WorkingDirectory, "--sandbox", p.config.Sandbox)
+		if goCache != "" {
+			args = append(args, "--add-dir", goCache)
+		}
 	}
 	args = append(args, "--config", fmt.Sprintf("approval_policy=%q", p.config.ApprovalPolicy))
 	model := p.config.Model
@@ -342,7 +363,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 	}
 	process, err := runtime.Start(processSpec{
 		Context: runCtx, Executable: p.config.ExecutablePath, Args: args,
-		Directory: request.Task.WorkingDirectory,
+		Directory: request.Task.WorkingDirectory, Environment: environment,
 		Stdin:     strings.NewReader(executionPrompt(request.Task.Description, request.MemoryContext)),
 	})
 	if err != nil {
