@@ -30,6 +30,7 @@ func TestClaudeConfigurationUsesSharedAdapterAndPersistentIdentity(t *testing.T)
 	}
 	definition.Executable = os.Args[0]
 	definition.Args = []string{"-test.run=^TestConfiguredACPAgent$"}
+	definition.Model, definition.Mode = "", "" // The controlled agent offers neither.
 	definition.Environment["ORCH_COMPOSITION_AGENT"] = "1"
 	definition.Environment["GORACE"] = "atexit_sleep_ms=0"
 	definition.StartupTimeout, definition.ShutdownTimeout, definition.DrainTimeout = "2s", "100ms", "100ms"

@@ -25,6 +25,7 @@ or `SKILL.md`, which remains the primary architectural specification.
 | [0013](0013-allow-codex-over-acp-and-keep-the-built-in-default.md) | Allow Codex over ACP and keep the built-in default | Accepted |
 | [0014](0014-harden-ownership-delivery-and-api-access.md) | Harden ownership, delivery and API access | Accepted |
 | [0015](0015-answer-acp-permissions-by-policy.md) | Answer ACP permission requests by policy | Accepted |
+| [0016](0016-identify-agents-by-validated-names.md) | Identify agents by validated names | Accepted |
 
 ## When to write an ADR
 

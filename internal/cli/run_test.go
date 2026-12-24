@@ -57,7 +57,7 @@ func TestRunTestsAgentChangesInSeparateWorktree(t *testing.T) {
 					return
 				}
 				if r.URL.Path == "/api/v1/providers" {
-					fmt.Fprint(w, `{"providers":[]}`)
+					fmt.Fprint(w, `{"providers":[{"name":"codex","available":true}]}`)
 					return
 				}
 				status := domain.SessionRunning
@@ -117,7 +117,7 @@ func TestRunCancellationCancelsSession(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/api/v1/providers" {
-			fmt.Fprint(w, `{"providers":[]}`)
+			fmt.Fprint(w, `{"providers":[{"name":"codex","available":true}]}`)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/cancel") {
@@ -303,7 +303,9 @@ func TestRunStopsAgentAtBudget(t *testing.T) {
 		case r.URL.Path == "/health":
 			fmt.Fprint(w, `{"status":"ok"}`)
 		case r.URL.Path == "/api/v1/providers":
-			fmt.Fprint(w, `{"providers":[]}`)
+			fmt.Fprint(w, `{"providers":[{"name":"codex","available":true}]}`)
+		case strings.HasSuffix(r.URL.Path, "/events"):
+			http.NotFound(w, r) // Requested alongside the polls counted below.
 		case strings.HasSuffix(r.URL.Path, "/cancel"):
 			cancels++
 			fmt.Fprint(w, `{"accepted":true}`)
@@ -358,7 +360,7 @@ func TestRunContextIsOptionalAndRecorded(t *testing.T) {
 				case r.URL.Path == "/health":
 					fmt.Fprint(w, `{"status":"ok"}`)
 				case r.URL.Path == "/api/v1/providers":
-					fmt.Fprint(w, `{"providers":[]}`)
+					fmt.Fprint(w, `{"providers":[{"name":"codex","available":true}]}`)
 				case r.Method == http.MethodPost:
 					var body struct{ Task map[string]string }
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

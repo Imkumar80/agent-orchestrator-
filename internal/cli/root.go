@@ -17,6 +17,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/tui"
 	"github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
 )
 
 const Version = "0.1.0"
@@ -220,8 +221,8 @@ func (r Runner) task(ctx context.Context, c *client.Client, args []string) error
 	if strings.TrimSpace(*description) == "" {
 		return errors.New("--description is required")
 	}
-	name := domain.AgentProvider(*provider)
-	if err := name.Validate(); err != nil {
+	name, err := domain.ParseAgentProvider(*provider)
+	if err != nil {
 		return err
 	}
 	abs, err := filepath.Abs(*workdir)
@@ -372,7 +373,7 @@ func (r Runner) provider(ctx context.Context, c *client.Client, args []string) e
 				status = fmt.Sprintf("registered; auth=%s session=%s model=%s ready=%t", item.Readiness.Authentication.State, item.Readiness.Session.State, item.Readiness.Model.State, item.Readiness.Ready)
 			}
 		}
-		fmt.Fprintf(r.Out, "%-10s %s\n", item.Name, status)
+		fmt.Fprintf(r.Out, "%-10s %s\n", readiness.Label(item.Name, item.Readiness), status)
 	}
 	return nil
 }

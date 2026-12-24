@@ -41,7 +41,7 @@ func TestLoadFromLookupEnvironmentOverrides(t *testing.T) {
 func TestLoadFromLookupRejectsInvalidConfiguration(t *testing.T) {
 	for name, values := range map[string]map[string]string{
 		"empty provider list": {EnvEnabledProviders: ""},
-		"unknown provider":    {EnvEnabledProviders: "codex,other"},
+		"invalid provider":    {EnvEnabledProviders: "codex,not valid"},
 		"duplicate provider":  {EnvEnabledProviders: "codex,codex"},
 		"invalid shutdown":    {EnvShutdownTimeout: "soon"},
 	} {

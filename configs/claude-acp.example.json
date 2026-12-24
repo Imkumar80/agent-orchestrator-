@@ -1,14 +1,22 @@
 {
   "name": "claude",
-  "executable": "C:/tools/claude-agent-acp/claude-agent-acp.exe",
-  "args": [],
+  "display_name": "Claude",
+  "runtime": "claude-agent-acp",
+  "login": "claude",
+  "transport": "stdio",
+  "executable": "C:/Program Files/nodejs/node.exe",
+  "args": ["C:/tools/claude-agent-acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"],
   "directory": "",
   "environment": {
-    "CLAUDE_AGENT_ACP_PROTOCOL": "v1"
+    "CLAUDE_AGENT_ACP_PROTOCOL": "v1",
+    "CLAUDE_CODE_EXECUTABLE": "C:/Users/YOU/.local/bin/claude.exe"
   },
   "startup_timeout": "60s",
   "shutdown_timeout": "15s",
   "drain_timeout": "5s",
   "event_timeout": "1s",
-  "buffer": 256
+  "buffer": 256,
+  "model": "haiku",
+  "mode": "default",
+  "permission_policy": "allow_edits"
 }

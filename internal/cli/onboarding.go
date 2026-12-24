@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -100,7 +101,7 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 		return err
 	}
 	for {
-		fmt.Fprintln(r.Out, "Providers: codex (built in, or ACP), claude/opencode/hermes/openclaw (configured ACP subprocess; runtime compatibility must be verified separately). Enter skip to finish or save an incomplete setup.")
+		fmt.Fprintln(r.Out, "Providers: codex (built in, or ACP), claude/opencode/hermes/openclaw or a name of your own (configured ACP subprocess; runtime compatibility must be verified separately). Enter skip to finish or save an incomplete setup.")
 		nameText, e := ask("Provider", "skip")
 		if e != nil {
 			return e
@@ -108,9 +109,9 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 		if nameText == "skip" {
 			break
 		}
-		name := domain.AgentProvider(nameText)
-		if name.Validate() != nil {
-			fmt.Fprintln(r.Out, "Unsupported provider name; choose a listed identifier.")
+		name, e := domain.ParseAgentProvider(nameText)
+		if e != nil {
+			fmt.Fprintln(r.Out, "Invalid provider name; use lowercase letters, digits and single dashes, starting with a letter.")
 			continue
 		}
 		defaultExecutable := nameText
@@ -426,11 +427,24 @@ func (r Runner) doctorOptions(ctx context.Context, c *client.Client, args []stri
 	return r.printDiagnostics(report)
 }
 func printProvider(w io.Writer, p readiness.Provider) {
-	fmt.Fprintf(w, "%s: executable=%s configuration=%s auth=%s session=%s model=%s ready=%t\n", p.Name, p.Installed.State, p.Configuration.State, p.Authentication.State, p.Session.State, p.Model.State, p.Ready)
+	fmt.Fprintf(w, "%s: executable=%s configuration=%s auth=%s session=%s model=%s ready=%t\n", p.Label(), p.Installed.State, p.Configuration.State, p.Authentication.State, p.Session.State, p.Model.State, p.Ready)
 	for _, v := range []readiness.Fact{p.Installed, p.Configuration, p.Authentication, p.Session, p.Model} {
 		if v.Remediation != "" {
 			fmt.Fprintln(w, "  "+v.Remediation)
 		}
+	}
+	if a := p.ACP; a != nil {
+		list := func(values []string) string {
+			if len(values) == 0 {
+				return "none advertised"
+			}
+			return strings.Join(values, ", ")
+		}
+		fmt.Fprintf(w, "  Agent: %s %s (runtime label: %s)\n", cmp.Or(a.Name, "did not identify itself"), a.Version, cmp.Or(a.Runtime, "none"))
+		fmt.Fprintf(w, "  Modes: %s (agent default: %s)\n", list(a.Modes), cmp.Or(a.Mode, "unknown"))
+		fmt.Fprintf(w, "  Models: %s (agent default: %s)\n", list(a.Models), cmp.Or(a.Model, "unknown"))
+		fmt.Fprintf(w, "  Load session: %t; session capabilities: %s\n", a.LoadSession, list(a.SessionCapabilities))
+		fmt.Fprintln(w, "  Streaming, cancellation and permission requests are part of ACP v1 but not advertised; token usage is not advertised. Only a real task shows whether they work.")
 	}
 }
 func (r Runner) printDiagnostics(report readiness.Report) error {

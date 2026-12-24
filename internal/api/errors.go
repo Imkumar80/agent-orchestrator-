@@ -56,7 +56,7 @@ func mapError(err error) (int, string, string) {
 	case errors.Is(err, domain.ErrTooManyTasks):
 		return http.StatusTooManyRequests, "too_many_tasks", "The server is already running its maximum number of tasks."
 	case errors.Is(err, domain.ErrUnsupportedProvider):
-		return http.StatusUnprocessableEntity, "unsupported_provider", "The requested provider is not supported."
+		return http.StatusUnprocessableEntity, "unsupported_provider", "The provider name is not valid."
 	case errors.Is(err, domain.ErrSessionNotFound):
 		return http.StatusNotFound, "session_not_found", "The session was not found."
 	case errors.Is(err, domain.ErrMemoryNotFound):

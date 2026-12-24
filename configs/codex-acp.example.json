@@ -1,5 +1,7 @@
 {
   "name": "codex",
+  "runtime": "codex-acp",
+  "transport": "stdio",
   "executable": "C:/Program Files/nodejs/node.exe",
   "args": ["C:/tools/codex-acp/node_modules/@agentclientprotocol/codex-acp/dist/index.js"],
   "directory": "",

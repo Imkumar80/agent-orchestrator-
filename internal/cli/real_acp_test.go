@@ -110,9 +110,9 @@ func TestRealACPAgent(t *testing.T) {
 	}
 
 	t.Run("failing verification is not a pass", func(t *testing.T) {
-		output, err := runCLI("run", "--repo", repo, "--provider", string(definition.Name), "--attempts", "1", "--description", "Append the line // reviewed to the end of max.go. Change nothing else, even if you notice a bug.", "--", "go", "test", "./...")
+		output, err := runCLI("run", "--repo", repo, "--provider", string(definition.Name), "--attempts", "1", "--description", "With your file editing tool, not the shell, append the line // reviewed to the end of max.go. Change nothing else, even if you notice a bug.", "--", "go", "test", "./...")
 		defer discard(output)
-		if err == nil || !strings.Contains(output, "NOT PASSED") {
+		if err == nil || !strings.Contains(output, "NOT PASSED") || !strings.Contains(output, "Testing:") {
 			t.Errorf("error = %v", err)
 		}
 		if id := taskID.FindStringSubmatch(output); id != nil {

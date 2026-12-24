@@ -11,9 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
 	"github.com/Imkumar80/agent-orchestrator-/internal/config"
@@ -30,15 +33,94 @@ type Fact struct {
 }
 type Provider struct {
 	Name           domain.AgentProvider `json:"name"`
+	DisplayName    string               `json:"display_name,omitempty"`
 	Installed      Fact                 `json:"installed"`
 	Configuration  Fact                 `json:"configuration"`
 	Authentication Fact                 `json:"authentication"`
 	Session        Fact                 `json:"session"`
 	Model          Fact                 `json:"model"`
+	ACP            *ACPAgent            `json:"acp,omitempty"` // What a probe learned.
 	CanSubmit      bool                 `json:"can_submit"`
 	Ready          bool                 `json:"ready"`
 	CheckedAt      time.Time            `json:"checked_at"`
 }
+
+// ACPAgent is what an ACP agent said about itself during a probe. ACP has no
+// capability for some features, so those say what is known instead of guessing.
+type ACPAgent struct {
+	Runtime             string   `json:"runtime,omitempty"` // The configured label.
+	Name                string   `json:"name,omitempty"`
+	Version             string   `json:"version,omitempty"`
+	Modes               []string `json:"modes"`
+	Mode                string   `json:"mode,omitempty"` // The agent's own default.
+	Models              []string `json:"models"`
+	Model               string   `json:"model,omitempty"`
+	LoadSession         bool     `json:"load_session"`
+	SessionCapabilities []string `json:"session_capabilities"`
+	Streaming           string   `json:"streaming"`
+	Cancellation        string   `json:"cancellation"`
+	Permissions         string   `json:"permissions"`
+	TokenUsage          string   `json:"token_usage"`
+}
+
+const (
+	baseline      = "part_of_acp_v1_not_advertised"
+	notAdvertised = "not_advertised"
+)
+
+func describe(runtime string, initialization protocol.InitializeResult, session *protocol.Session) *ACPAgent {
+	agent := &ACPAgent{Runtime: runtime, LoadSession: initialization.AgentCapabilities.LoadSession, Streaming: baseline, Cancellation: baseline, Permissions: baseline, TokenUsage: notAdvertised}
+	if info := initialization.AgentInfo; info != nil {
+		agent.Name, agent.Version = printable(info.Name), printable(info.Version)
+	}
+	values, current := session.Offers("mode")
+	agent.Modes, agent.Mode = printables(values), printable(current)
+	values, current = session.Offers("model")
+	agent.Models, agent.Model = printables(values), printable(current)
+	values = nil
+	for name, value := range initialization.AgentCapabilities.SessionCapabilities {
+		if name != "_meta" && string(value) != "null" {
+			values = append(values, name)
+		}
+	}
+	sort.Strings(values)
+	agent.SessionCapabilities = printables(values)
+	return agent
+}
+
+// printable makes agent text safe to show in a terminal.
+func printable(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, text)
+	if runes := []rune(text); len(runes) > 100 {
+		return string(runes[:100])
+	}
+	return text
+}
+
+func printables(values []string) []string {
+	result := []string{}
+	for _, value := range values[:min(len(values), 100)] {
+		result = append(result, printable(value))
+	}
+	return result
+}
+
+// Label shows the name that commands accept, then the display name if there is one.
+func (p Provider) Label() string { return Label(p.Name, &p) }
+
+// Label is for listings in which readiness may be missing.
+func Label(name domain.AgentProvider, p *Provider) string {
+	if p == nil || p.DisplayName == "" {
+		return string(name)
+	}
+	return string(name) + " (" + p.DisplayName + ")"
+}
+
 type Report struct {
 	WorkspaceRoot string     `json:"workspace_root,omitempty"`
 	Address       string     `json:"address,omitempty"`
@@ -109,7 +191,7 @@ func (s *Service) Report(ctx context.Context, probe bool) Report {
 					v.Model = current.Model
 				}
 			}
-			if v.Model.State == "verified" && v.Authentication.State == "unknown" && v.Session.State == "initialized" {
+			if v.Configuration.State == "configured" && v.Model.State == "verified" && v.Authentication.State == "unknown" && v.Session.State == "initialized" {
 				v.CanSubmit = true
 			}
 			v.Ready = v.CanSubmit && v.Model.State == "verified"
@@ -132,7 +214,11 @@ func (s *Service) Report(ctx context.Context, probe bool) Report {
 		if _, err := exec.LookPath(draft.Executable); err == nil {
 			installed.State = "installed"
 		}
-		r.Providers = append(r.Providers, Provider{Name: draft.Name, Installed: installed, Configuration: Fact{State: "disabled", Remediation: "Resume setup to configure and enable this provider."}, Authentication: Fact{State: "unknown"}, Session: Fact{State: "unverified"}, Model: Fact{State: "unverified"}})
+		display := ""
+		if draft.ACP != nil {
+			display = draft.ACP.DisplayName
+		}
+		r.Providers = append(r.Providers, Provider{Name: draft.Name, DisplayName: display, Installed: installed, Configuration: Fact{State: "disabled", Remediation: "Resume setup to configure and enable this provider."}, Authentication: Fact{State: "unknown"}, Session: Fact{State: "unverified"}, Model: Fact{State: "unverified"}})
 	}
 	return r
 }
@@ -165,6 +251,9 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 	var args []string
 	var err error
 	definition := c.ACPDefinition(name)
+	if definition != nil {
+		v.DisplayName = definition.DisplayName
+	}
 	builtInCodex := name == domain.ProviderCodex && definition == nil
 	if builtInCodex {
 		executable, args, err = codex.DiagnosticCommand(executable)
@@ -194,14 +283,18 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		}
 		return v
 	}
-	if name == domain.ProviderCodex {
+	login := definition.LoginProvider()
+	if login == "" {
+		v.Authentication.Detail = "No login is configured for this agent, so none was checked."
+	}
+	if login == domain.ProviderCodex {
 		// The ACP bridge shares the Codex CLI's login. CODEX_PATH selects the CLI
 		// it runs; without either CLI the login state stays unknown.
 		if cli, cliArgs, cliErr := codex.DiagnosticCommand(definition.Environment["CODEX_PATH"]); cliErr == nil {
 			v.Authentication = codexAuthentication(ctx, cli, cliArgs, environment(c, name, definition.Environment))
 		}
 	}
-	if name == domain.ProviderClaude {
+	if login == domain.ProviderClaude {
 		authExecutable := ""
 		authArgs := []string{"auth", "status", "--json"}
 		for _, p := range c.ProviderProfiles {
@@ -240,15 +333,19 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 		v.Session = Fact{State: "unknown", Remediation: "Configure an explicit existing workspace."}
 		return v
 	}
-	if acpProbe(ctx, executable, args, work, environment(c, name, definition.Environment), definition.AuthMethodID) {
+	if agent, unavailable, ok := acpProbe(ctx, executable, args, work, environment(c, name, definition.Environment), definition); ok {
+		v.ACP = agent
 		v.Session = Fact{State: "initialized", Detail: "ACP v1 initialize and native session/new succeeded; this is not model readiness."}
 		if definition.AuthMethodID != "" {
 			v.Authentication = Fact{State: "authenticated", Detail: "Explicitly selected, advertised ACP agent authentication method succeeded."}
 		}
+		if unavailable != "" {
+			v.Configuration = Fact{State: "error", Remediation: "The agent does not offer the configured " + unavailable + ", so tasks would not start. Choose one that it offers."}
+		}
 	} else {
 		v.Session = Fact{State: "error", Remediation: "Check executable arguments, ACP v1 support, workspace and provider authentication."}
 	}
-	v.CanSubmit = v.Session.State == "initialized" && v.Authentication.State == "authenticated"
+	v.CanSubmit = v.Configuration.State == "configured" && v.Session.State == "initialized" && v.Authentication.State == "authenticated"
 	return v
 }
 
@@ -271,7 +368,7 @@ func codexAuthentication(ctx context.Context, executable string, args, env []str
 // environment is what the agent itself would get, so a probe does not pass on a
 // credential that is withheld from tasks.
 func environment(c config.Config, name domain.AgentProvider, overrides map[string]string) []string {
-	base, _ := providers.AgentEnvironment(name, c.AgentEnvironment)
+	base, _ := providers.AgentEnvironment(c.LoginProvider(name), c.AgentEnvironment)
 	env := []string{}
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
@@ -351,10 +448,14 @@ func (s *stream) Close() error {
 	s.once.Do(func() { s.err = s.p.CloseStdin() })
 	return s.err
 }
-func acpProbe(ctx context.Context, executable string, args []string, work string, env []string, authMethod string) bool {
+
+// acpProbe creates a session without prompting it. It reports what the agent
+// offers and which configured choices ("mode", "model") are not among them.
+func acpProbe(ctx context.Context, executable string, args []string, work string, env []string, definition *config.ACPProcess) (agent *ACPAgent, unavailable string, initialized bool) {
+	authMethod := definition.AuthMethodID
 	p, err := (process.Supervisor{}).Start(process.Spec{Context: ctx, Executable: executable, Args: args, Directory: work, Environment: env, InteractiveStdin: true})
 	if err != nil {
-		return false
+		return nil, "", false
 	}
 	done := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, p.Stderr()); close(done) }()
@@ -371,13 +472,24 @@ func acpProbe(ctx context.Context, executable string, args []string, work string
 				for range client.Updates() {
 				}
 			}()
-			_, err = client.Initialize(ctx)
+			var initialization protocol.InitializeResult
+			initialization, err = client.Initialize(ctx)
 			if err == nil && authMethod != "" {
 				err = client.Authenticate(ctx, authMethod)
 			}
 			if err == nil {
-				_, err = client.NewSession(ctx, protocol.SessionRequest{CWD: work})
-				ok = err == nil
+				var session *protocol.Session
+				session, err = client.NewSession(ctx, protocol.SessionRequest{CWD: work})
+				if ok = err == nil; ok {
+					agent = describe(definition.Runtime, initialization, session)
+					var missing []string
+					for _, choice := range [][2]string{{"mode", definition.Mode}, {"model", definition.Model}} {
+						if offered, _ := session.Offers(choice[0]); choice[1] != "" && !slices.Contains(offered, choice[1]) {
+							missing = append(missing, choice[0])
+						}
+					}
+					unavailable = strings.Join(missing, " or ")
+				}
 			}
 		}
 	}
@@ -394,18 +506,18 @@ func acpProbe(ctx context.Context, executable string, args []string, work string
 	closeErr := p.Close()
 	if client != nil {
 		if err := client.WaitClosed(cleanupCtx); err != nil {
-			return false
+			return nil, "", false
 		}
 		select {
 		case <-updatesDone:
 		case <-cleanupCtx.Done():
-			return false
+			return nil, "", false
 		}
 	}
 	select {
 	case <-done:
 	case <-cleanupCtx.Done():
-		return false
+		return nil, "", false
 	}
-	return ok && waitErr == nil && closeErr == nil && cleanup.Err == nil && (!cleanup.Authoritative || cleanup.Confirmed)
+	return agent, unavailable, ok && waitErr == nil && closeErr == nil && cleanup.Err == nil && (!cleanup.Authoritative || cleanup.Confirmed)
 }

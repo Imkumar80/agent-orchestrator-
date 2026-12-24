@@ -222,14 +222,23 @@ func (h *Handler) listProviders(w http.ResponseWriter, r *http.Request) {
 		Readiness    any                       `json:"readiness,omitempty"`
 		Capabilities *domain.AgentCapabilities `json:"capabilities,omitempty"`
 	}
-	items := make([]providerItem, 0, len(domain.SupportedProviders()))
+	var configured []domain.AgentProvider
 	states := map[domain.AgentProvider]any{}
 	if h.operations.Diagnostics != nil {
 		for _, v := range h.operations.Diagnostics.Report(r.Context(), false).Providers {
 			states[v.Name] = v
+			configured = append(configured, v.Name)
 		}
 	}
-	for _, name := range domain.SupportedProviders() {
+	slices.Sort(configured)
+	names := domain.KnownProviders()
+	for _, name := range configured {
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	items := make([]providerItem, 0, len(names))
+	for _, name := range names {
 		available := h.providerCatalog != nil && h.providerCatalog.Has(name)
 		var capabilities *domain.AgentCapabilities
 		if catalog, ok := h.providerCatalog.(interface {

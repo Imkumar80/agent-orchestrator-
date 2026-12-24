@@ -84,8 +84,9 @@ Run it only after deciding to approve that usage:
 
 Readiness evidence is scoped to this daemon and deployment, not a permanent model
 entitlement. The test checks a completed provider task; it is not an exhaustive
-model/tool certification. Claude currently lacks authenticated live acceptance
-in this environment. OpenCode/Hermes live compatibility is not claimed.
+model/tool certification. Claude and Codex have completed real tasks through ACP, with
+the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
+OpenCode/Hermes live compatibility is not claimed.
 
 The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
 Providers, Doctor, Settings, Workspace Results and Help. In Providers/Doctor, `p`
@@ -376,7 +377,7 @@ go run ./cmd/server
 | `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message or output line, 64 KiB to 64 MiB. A longer one fails the task. |
 | `ORCHESTRATOR_AGENT_ENV` | Empty | Comma-separated names of secret-looking variables that agents may see. |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
-| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json` and [Using a real ACP agent](docs/provider-expansion/real-acp.md)). |
+| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Entries other than `codex` can have any name and need an ACP definition. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json` and [ACP runtime configuration](docs/provider-expansion/acp-runtime-configuration.md)). |
 | `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
 | `CODEX_MODEL` | Codex CLI setting | Optional model for the built-in Codex adapter. |
 | `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Grace period for server shutdown and session cleanup. |

@@ -176,6 +176,13 @@ func TestACPAgent(t *testing.T) {
 				pending = nil
 				continue
 			}
+			if mode == "launch" {
+				text, _ := json.Marshal(map[string]any{"args": os.Args[2:], "custom": os.Getenv("ORCH_CUSTOM"), "openai": os.Getenv("OPENAI_API_KEY"), "marker": os.Getenv("AGENT_ORCHESTRATOR_SESSION")})
+				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": string(text)}})
+				reply(pending, map[string]any{"stopReason": "end_turn"})
+				pending = nil
+				continue
+			}
 			if mode == "process-exit" {
 				os.Exit(9)
 			}

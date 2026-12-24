@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -57,19 +58,20 @@ type configValue struct {
 	Options []configValue `json:"options"`
 }
 
-func (o configOption) offers(value string) bool {
+func (o configOption) values() []string {
+	var values []string
 	for _, item := range o.Options {
-		if item.Value == value {
-			return true
+		if item.Value != "" {
+			values = append(values, item.Value)
 		}
 		for _, nested := range item.Options {
-			if nested.Value == value {
-				return true
-			}
+			values = append(values, nested.Value)
 		}
 	}
-	return false
+	return values
 }
+
+func (o configOption) offers(value string) bool { return slices.Contains(o.values(), value) }
 
 func (o configOption) current() string {
 	var value string
@@ -118,6 +120,25 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 	if option, ok := findOption(s.result.ConfigOptions, "mode"); ok {
 		return s.setOption(ctx, option, "mode", mode, ErrModeUnavailable)
 	}
+	modes, current := s.Offers("mode")
+	if !slices.Contains(modes, mode) {
+		return fmt.Errorf("%w: %q", ErrModeUnavailable, mode)
+	}
+	if current == mode {
+		return nil
+	}
+	return s.client.transport.Call(ctx, "session/set_mode", map[string]string{"sessionId": string(s.id), "modeId": mode}, nil)
+}
+
+// Offers returns what the agent advertised for "model" or "mode" when the
+// session was created, and the current value. Nothing means it advertised none.
+func (s *Session) Offers(category string) (values []string, current string) {
+	if option, ok := findOption(s.result.ConfigOptions, category); ok {
+		return option.values(), option.current()
+	}
+	if category != "mode" {
+		return nil, ""
+	}
 	// Agents without configuration options use the older session modes.
 	var modes struct {
 		Current   string `json:"currentModeId"`
@@ -127,15 +148,9 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 	}
 	_ = json.Unmarshal(s.result.Modes, &modes)
 	for _, item := range modes.Available {
-		if item.ID != mode {
-			continue
-		}
-		if modes.Current == mode {
-			return nil
-		}
-		return s.client.transport.Call(ctx, "session/set_mode", map[string]string{"sessionId": string(s.id), "modeId": mode}, nil)
+		values = append(values, item.ID)
 	}
-	return fmt.Errorf("%w: %q", ErrModeUnavailable, mode)
+	return values, modes.Current
 }
 
 func (s *Session) setOption(ctx context.Context, option configOption, category, value string, unavailable error) error {

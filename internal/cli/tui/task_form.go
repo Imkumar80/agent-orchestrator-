@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
 )
 
 const (
@@ -239,7 +240,7 @@ func (f taskForm) providerView(theme theme) string {
 				}
 			}
 		}
-		name := string(provider.Name)
+		name := readiness.Label(provider.Name, provider.Readiness)
 		if i == f.provider {
 			prefix := "  "
 			if f.focus == taskFocusProvider {

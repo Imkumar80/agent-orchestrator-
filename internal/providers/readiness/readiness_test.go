@@ -56,8 +56,15 @@ func TestReadinessACPAgent(t *testing.T) {
 		switch request.Method {
 		case "initialize":
 			result = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{}, "authMethods": []any{}}
+			if os.Getenv("ORCH_READINESS_RICH") == "1" {
+				result = map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "fake", "version": "3"}, "agentCapabilities": map[string]any{"loadSession": true, "sessionCapabilities": map[string]any{"list": map[string]any{}, "fork": nil, "close": map[string]any{}}}, "authMethods": []any{}}
+			}
 		case "session/new":
 			result = map[string]any{"sessionId": "controlled-native"}
+			if os.Getenv("ORCH_READINESS_RICH") == "1" {
+				result = map[string]any{"sessionId": "controlled-native", "modes": map[string]any{"currentModeId": "ask", "availableModes": []any{map[string]any{"id": "ask", "name": "Ask"}, map[string]any{"id": "write\x1b[2J", "name": "Write"}}},
+					"configOptions": []any{map[string]any{"id": "m", "category": "model", "type": "select", "currentValue": "small", "options": []any{map[string]any{"group": "all", "options": []any{map[string]any{"value": "small"}, map[string]any{"value": "large"}}}}}}}
+			}
 		default:
 			os.Exit(4)
 		}

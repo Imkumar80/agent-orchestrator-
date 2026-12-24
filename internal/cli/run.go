@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -66,14 +67,22 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if *attempts < 1 || *budget < 0 {
 		return errors.New("--attempts must be at least 1 and --budget must not be negative")
 	}
-	name := domain.AgentProvider(*provider)
-	if err := name.Validate(); err != nil {
+	name, err := domain.ParseAgentProvider(*provider)
+	if err != nil {
 		return err
 	}
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if _, err := c.Health(healthCtx); err != nil {
 		return fmt.Errorf("server at %s is unreachable; start it with 'agent-orchestrator serve'", c.BaseURL())
+	}
+	// A mistyped name is well-formed, so ask before a worktree is created for it.
+	available, canContinue, err := lookUp(ctx, c, name)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return fmt.Errorf("provider %q is not enabled on the server; see 'agent-orchestrator provider list'", name)
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -125,7 +134,6 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			fmt.Fprintf(r.Out, "Context   about %d tokens from %s\n", record.ContextTokens, strings.Join(found.Files, ", "))
 		}
 	}
-	canContinue := continues(ctx, c, name)
 
 	var failure error
 	var used domain.TokenUsage
@@ -155,6 +163,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if *budget > 0 {
 			limit = *budget - used.Total()
 		}
+		refusals := countRefusals(ctx, c, response.Session.ID)
 		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, limit)
 		if err != nil {
 			return fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
@@ -164,6 +173,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			fmt.Fprintf(r.Out, "Tokens: %s\n", usageText(*session.Usage))
 		} else {
 			usageKnown = false
+		}
+		if count := refusals(); count > 0 {
+			fmt.Fprintf(r.Err, "note: %d permission request(s) from %s were not granted; see permission_policy and mode in its configuration\n", count, name)
 		}
 		if limit > 0 && !live {
 			fmt.Fprintf(r.Err, "warning: %s did not report tokens while running, so the budget was not enforced during this attempt\n", name)
@@ -287,19 +299,19 @@ func dropUnstaged(ctx context.Context, worktree string) error {
 	return err
 }
 
-// continues reports whether the provider can continue an ended conversation.
-// If that is unknown, retries start a new one, which every provider supports.
-func continues(ctx context.Context, c *client.Client, name domain.AgentProvider) bool {
+// lookUp reports whether the server has the provider and whether that can
+// continue an ended conversation. Otherwise retries start a new one.
+func lookUp(ctx context.Context, c *client.Client, name domain.AgentProvider) (available, continues bool, err error) {
 	providers, err := c.ListProviders(ctx)
 	if err != nil {
-		return false
+		return false, false, err
 	}
 	for _, p := range providers {
-		if p.Name == name && p.Capabilities != nil {
-			return p.Capabilities.Continuation
+		if p.Name == name {
+			return p.Available, p.Capabilities != nil && p.Capabilities.Continuation, nil
 		}
 	}
-	return false
+	return false, false, nil
 }
 
 // clip keeps the start and the end of long output, where failures usually are.
@@ -334,6 +346,32 @@ func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err e
 		}
 	}
 	return err
+}
+
+// countRefusals follows a session's events until the returned function is called.
+// The count only helps to explain a result, so a stream that fails is ignored.
+func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID) func() int {
+	ctx, cancel := context.WithCancel(ctx)
+	count, done := 0, make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.StreamEvents(ctx, id, func(event client.Event) error {
+			var request struct{ Kind, Decision string }
+			if json.Unmarshal(event.Payload, &request) == nil && request.Kind == "permission_request" && !strings.HasPrefix(request.Decision, "allow_") {
+				count++
+			}
+			return nil
+		})
+	}()
+	return func() int {
+		select {
+		case <-done: // The server ends the stream of a finished session.
+		case <-time.After(2 * time.Second):
+		}
+		cancel()
+		<-done
+		return count
+	}
 }
 
 // waitForSession polls until the session ends. Cancelling the command also

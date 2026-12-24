@@ -65,6 +65,9 @@ func TestConfiguredACPAgent(t *testing.T) {
 			result = map[string]any{"protocolVersion": 1}
 		case "session/new":
 			result = map[string]any{"sessionId": "composition-native"}
+			if os.Getenv("ORCH_COMPOSITION_ECHO") == "1" {
+				result = map[string]any{"sessionId": os.Args[len(os.Args)-1] + "|" + os.Getenv("ORCH_OWN") + "|" + os.Getenv("OPENAI_API_KEY")}
+			}
 		case "session/prompt":
 			result = map[string]any{"stopReason": "end_turn"}
 		default:
@@ -165,5 +168,48 @@ func TestCodexUsesACPOnlyWhenConfigured(t *testing.T) {
 	}
 	if _, ok := viaACP.(*acpprovider.Provider); !ok || viaACP.Name() != domain.ProviderCodex {
 		t.Fatalf("configured Codex adapter = %T", viaACP)
+	}
+}
+
+func TestEachRuntimeGetsItsOwnLaunchSettings(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "key")
+	withLogin := func(c config.ACPProcess, login string) config.ACPProcess { c.Login = login; return c }
+	b, err := events.NewBroker(events.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Shutdown()
+	definition := func(name domain.AgentProvider, runtime, own string) config.ACPProcess {
+		return config.ACPProcess{Name: name, Runtime: runtime, Executable: os.Args[0], Args: []string{"-test.run=^TestConfiguredACPAgent$", "--", own}, StartupTimeout: "10s", Environment: map[string]string{"ORCH_COMPOSITION_AGENT": "1", "ORCH_COMPOSITION_ECHO": "1", "ORCH_OWN": own, "GORACE": "atexit_sleep_ms=0"}}
+	}
+	for _, test := range []struct {
+		definitions []config.ACPProcess
+		want        map[domain.AgentProvider]string
+	}{
+		{[]config.ACPProcess{definition("codex", "", "one"), definition("hermes", "example", "two")}, map[domain.AgentProvider]string{"codex": "one|one|key", "hermes": "two|two|"}},
+		// Another program under the name codex must not get the Codex login.
+		{[]config.ACPProcess{definition("codex", "example", "three")}, map[domain.AgentProvider]string{"codex": "three|three|"}},
+		// A name or runtime that merely looks like Codex implies nothing; only login does.
+		{[]config.ACPProcess{definition("codex-2", "codex-acp", "four"), withLogin(definition("my-agent", "", "five"), "codex"), withLogin(definition("other", "", "six"), "claude"), withLogin(definition("codex", "", "seven"), "none")},
+			map[domain.AgentProvider]string{"codex-2": "four|four|", "my-agent": "five|five|key", "other": "six|six|", "codex": "seven|seven|"}},
+	} {
+		for name, want := range test.want {
+			p, err := configuredProvider(config.Config{ACPProviders: test.definitions}, name, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			ref, err := p.Start(ctx, ports.StartRequest{SessionID: "s", Task: domain.Task{ID: "t", Description: "d", Provider: name, WorkingDirectory: t.TempDir(), CreatedAt: time.Now().UTC()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.(ports.AgentExecutionWaiter).Wait(ctx, ref); err != nil {
+				t.Error(err)
+			}
+			if ref.NativeProviderSessionID != want {
+				t.Errorf("%s was launched with %q, want %q", name, ref.NativeProviderSessionID, want)
+			}
+		}
 	}
 }

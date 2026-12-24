@@ -189,7 +189,7 @@ func TestCoordinatorRejectsInvalidPlans(t *testing.T) {
 		{name: "missing task ID", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{Description: task.Description, Provider: task.Provider}}}},
 		{name: "missing description", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{ID: "one", Provider: task.Provider}}}},
 		{name: "changed description", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{ID: "one", Description: "different scope", Provider: task.Provider}}}},
-		{name: "unsupported provider", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{ID: "one", Description: task.Description, Provider: "unknown"}}}},
+		{name: "unsupported provider", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{ID: "one", Description: task.Description, Provider: "Not valid"}}}},
 		{name: "dependency", plan: ports.PlanResponse{Tasks: []ports.PlannedTask{{ID: "one", Description: task.Description, Provider: task.Provider, DependsOn: []string{"other"}}}}},
 	}
 	for _, test := range tests {
