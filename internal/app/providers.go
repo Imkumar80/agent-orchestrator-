@@ -15,7 +15,7 @@ import (
 func configuredProvider(cfg config.Config, name domain.AgentProvider, publisher ports.EventPublisher) (ports.AgentProvider, error) {
 	c := cfg.ACPDefinition(name)
 	if c == nil && name == domain.ProviderCodex {
-		return codex.NewProvider(codex.Config{ExecutablePath: cfg.CodexExecutable, Publisher: publisher})
+		return codex.NewProvider(codex.Config{ExecutablePath: cfg.CodexExecutable, Model: cfg.CodexModel, Publisher: publisher})
 	}
 	if c == nil {
 		return nil, fmt.Errorf("provider %q is enabled but no adapter is configured", name)

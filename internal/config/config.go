@@ -17,6 +17,7 @@ const (
 	EnvDatabasePath              = "ORCHESTRATOR_SQLITE_PATH"
 	EnvEnabledProviders          = "ORCHESTRATOR_ENABLED_PROVIDERS"
 	EnvCodexExecutable           = "CODEX_EXECUTABLE"
+	EnvCodexModel                = "CODEX_MODEL"
 	EnvShutdownTimeout           = "ORCHESTRATOR_SHUTDOWN_TIMEOUT"
 	EnvMemoryEnabled             = "ORCHESTRATOR_MEMORY_ENABLED"
 	EnvMemoryContextBytes        = "ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES"
@@ -33,6 +34,7 @@ type Config struct {
 	SQLitePath            string
 	EnabledProviders      []domain.AgentProvider
 	CodexExecutable       string
+	CodexModel            string
 	GracefulShutdown      time.Duration
 	MemoryEnabled         bool
 	MemoryContextMaxBytes int
@@ -72,6 +74,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		HTTPAddress:           get(EnvHTTPAddress, DefaultHTTPAddress),
 		SQLitePath:            get(EnvDatabasePath, DefaultDatabasePath),
 		CodexExecutable:       get(EnvCodexExecutable, ""),
+		CodexModel:            get(EnvCodexModel, ""),
 		GracefulShutdown:      DefaultShutdownWindow,
 		MemoryEnabled:         true,
 		MemoryContextMaxBytes: DefaultMemoryContextMaxBytes,

@@ -289,6 +289,20 @@ go run ./cmd/orchestrator session cancel SESSION_ID
 
 Press `Ctrl+C` to stop following a log stream. Press `Ctrl+C` in the server window to stop the server.
 
+### Run a task and test the result
+
+With the server running, `run` gives the agent its own git worktree and branch,
+then runs your test command there:
+
+```powershell
+go run ./cmd/orchestrator run --description "Fix the login bug" -- go test ./...
+```
+
+It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
+error unless the tests pass. Your checkout is not changed and nothing is committed
+or merged. The agent starts from the last commit, so commit your work first. Check
+the diff for edits to the tests themselves; a pass only means the command succeeded.
+
 ### Optional: open the interactive dashboard
 
 With the server running, start the terminal UI from another window:
@@ -323,6 +337,7 @@ go run ./cmd/server
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
 | `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json`). |
 | `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
+| `CODEX_MODEL` | Codex CLI setting | Optional model for the built-in Codex adapter. |
 | `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Grace period for server shutdown and session cleanup. |
 | `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server URL used by the CLI. |
 | `ORCHESTRATOR_MEMORY_ENABLED` | `true` | Whether retrieved memories are added to new task context. |

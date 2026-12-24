@@ -21,6 +21,7 @@ func TestLoadFromLookupEnvironmentOverrides(t *testing.T) {
 		EnvHTTPAddress:      "localhost:9090",
 		EnvDatabasePath:     "custom/store.db",
 		EnvEnabledProviders: "codex",
+		EnvCodexModel:       "cheap",
 		EnvCodexExecutable:  "C:/tools/codex.exe",
 		EnvShutdownTimeout:  "30s",
 	}
@@ -32,7 +33,7 @@ func TestLoadFromLookupEnvironmentOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	if config.HTTPAddress != "localhost:9090" || config.SQLitePath != "custom/store.db" ||
-		config.CodexExecutable != "C:/tools/codex.exe" || config.GracefulShutdown != 30*time.Second {
+		config.CodexExecutable != "C:/tools/codex.exe" || config.CodexModel != "cheap" || config.GracefulShutdown != 30*time.Second {
 		t.Fatalf("environment override not applied: %#v", config)
 	}
 }

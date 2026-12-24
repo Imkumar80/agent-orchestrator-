@@ -113,6 +113,16 @@ func TestOnboardingProfileDaemonDiagnosticsTaskAndWorkspace(t *testing.T) {
 		}
 	}
 	report, err := api.Diagnostics(check, true)
+	// Startup runs its own probe. A request that overlaps it is answered without
+	// probing, so ask again until a probe result is available.
+	for err == nil && report.Providers[0].Session.State == "unverified" {
+		select {
+		case <-check.Done():
+			t.Fatal(check.Err())
+		case <-tick.C:
+		}
+		report, err = api.Diagnostics(check, true)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

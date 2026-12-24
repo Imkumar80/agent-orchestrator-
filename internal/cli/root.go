@@ -113,6 +113,8 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "start":
 		return r.start(ctx, apiClient, server, args[1:])
+	case "run":
+		return r.run(ctx, apiClient, args[1:])
 	case "task":
 		return r.task(ctx, apiClient, args[1:])
 	case "session":
@@ -168,6 +170,7 @@ Commands:
   setup                         Guided provider and local deployment setup
   start                         Start/check daemon, run doctor and launch TUI
   serve                         Start the orchestration HTTP server
+  run                           Run a task in a git worktree, then test the result
   task create                   Create and start a task
   session get <session_id>      Show a session
   session cancel <session_id>  Interrupt a session
@@ -283,7 +286,7 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 		}
 		fmt.Fprintf(r.Out, "Session: %s\n\nProvider     %s\nStatus       %s\nCreated      %s\nUpdated      %s\n", s.ID, s.Provider, s.Status, s.CreatedAt.Format(time.RFC3339), s.UpdatedAt.Format(time.RFC3339))
 		if s.Usage != nil {
-			fmt.Fprintf(r.Out, "Tokens       %d (input %d, of which cached %d; output %d)\n", s.Usage.Total(), s.Usage.InputTokens, s.Usage.CachedInputTokens, s.Usage.OutputTokens)
+			fmt.Fprintf(r.Out, "Tokens       %s\n", usageText(*s.Usage))
 		}
 		if s.Status.Terminal() {
 			fmt.Fprintln(r.Out, "\nThis session is terminal.")
