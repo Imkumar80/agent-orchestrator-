@@ -385,7 +385,7 @@ After the next report that the exact bundled CLI had been authenticated, readine
 was checked again before launching any task. Both the adapter's `--cli auth status
 --json` delegation and a direct invocation of its bundled native `claude.exe`
 reported `loggedIn=false`, `authMethod=none`, with configuration directory
-`C:\Users\kumar\.claude`. A separate check outside the sandbox returned the same
+`%USERPROFILE%\.claude`. A separate check outside the sandbox returned the same
 result under the same Windows identity. Inspection of the pinned wrapper confirmed
 that `--cli` forwards to the bundled executable with inherited stdio; this check
 did not identify a wrapper or sandbox explanation. Credential contents were not

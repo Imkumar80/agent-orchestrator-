@@ -56,7 +56,7 @@ cwd, while each native ACP session receives the explicit task working directory.
 Terminal 1, after supplying the prerequisite:
 
 ```powershell
-Set-Location C:\Users\kumar\Agent-Ochestrator
+Set-Location C:\path\to\agent-orchestrator
 $testRoot = Join-Path $env:TEMP ('orchestrator-opencode-' + [guid]::NewGuid().ToString('N'))
 $work = Join-Path $testRoot 'workspace'
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -140,7 +140,7 @@ After that probe and model setup, use another terminal with the exact workspace
 path printed/chosen in Terminal 1:
 
 ```powershell
-Set-Location C:\Users\kumar\Agent-Ochestrator
+Set-Location C:\path\to\agent-orchestrator
 go run ./cmd/orchestrator --server http://127.0.0.1:8080 doctor
 go run ./cmd/orchestrator --server http://127.0.0.1:8080 provider list --json
 go run ./cmd/orchestrator --server http://127.0.0.1:8080 task create --provider opencode --workdir 'ABSOLUTE_TEST_WORKSPACE' --description 'Create a file named ORCHESTRATOR_OPENCODE_OK.txt containing exactly the text OPENCODE_E2E_OK. Do not modify any other files.' --json
