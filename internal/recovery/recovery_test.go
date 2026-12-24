@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,12 @@ type memoryRepo struct {
 	items map[domain.SessionID]domain.Session
 }
 
+func (r *memoryRepo) SaveMemoryTrace(context.Context, domain.SessionID, domain.SessionMemoryTrace) error {
+	return nil
+}
+func (r *memoryRepo) GetMemoryTrace(context.Context, domain.SessionID) (domain.SessionMemoryTrace, error) {
+	return domain.SessionMemoryTrace{}, errors.New("memory trace not found")
+}
 func (r *memoryRepo) Create(_ context.Context, s domain.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -160,6 +167,23 @@ func TestRecoveryProviderErrorBecomesInterrupted(t *testing.T) {
 	got, _ := repo.Get(context.Background(), s.ID)
 	if got.Status != domain.SessionInterrupted || report.Unrecoverable != 1 || p.calls != 1 {
 		t.Fatalf("session=%+v report=%+v calls=%d", got, report, p.calls)
+	}
+}
+
+func TestRecoveryPreservesCancellationIntent(t *testing.T) {
+	repo := newRepo()
+	s := testSession("cancel-intent", domain.SessionCancelling)
+	s.Error = &domain.ErrorInfo{Code: "application_shutdown", Message: "application shutdown requested execution stop"}
+	repo.items[s.ID] = s
+	registry := providers.NewRegistry()
+	lifecycle, _ := session.NewLifecycleManager(repo)
+	svc, _ := New(repo, repo, registry, lifecycle, nil)
+	if _, err := svc.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := repo.Get(context.Background(), s.ID)
+	if got.Status != domain.SessionInterrupted || got.Error == nil || got.Error.Code != "application_shutdown" || !strings.Contains(got.Error.Message, "could not be confirmed after restart") {
+		t.Fatalf("recovered session=%+v", got)
 	}
 }
 

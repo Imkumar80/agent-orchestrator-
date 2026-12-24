@@ -1,0 +1,54 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+)
+
+// runRecord is one line of the local run log, kept so runs with and without
+// --context can be compared on real tasks.
+type runRecord struct {
+	Time          time.Time            `json:"time"`
+	TaskID        domain.TaskID        `json:"task_id"`
+	Repository    string               `json:"repository"`
+	Commit        string               `json:"commit"`
+	Description   string               `json:"description"`
+	Provider      domain.AgentProvider `json:"provider"`
+	Model         string               `json:"model,omitempty"`
+	StrongModel   string               `json:"strong_model,omitempty"`
+	Context       bool                 `json:"context"`
+	ContextFiles  []string             `json:"context_files,omitempty"`
+	ContextTokens int                  `json:"context_tokens_estimate"`
+	Attempts      int                  `json:"attempts"`
+	Seconds       int                  `json:"seconds"`
+	TotalTokens   int64                `json:"total_tokens"`
+	NewInput      int64                `json:"new_input_tokens"`
+	CachedInput   int64                `json:"cached_input_tokens"`
+	OutputTokens  int64                `json:"output_tokens"`
+	TokensKnown   bool                 `json:"tokens_known"`
+	Passed        bool                 `json:"passed"`
+	Error         string               `json:"error,omitempty"`
+}
+
+func appendRunRecord(path string, record runRecord) error {
+	line, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(append(line, '\n'))
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}

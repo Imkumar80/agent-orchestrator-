@@ -15,15 +15,19 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/app"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/tui"
+	"github.com/Imkumar80/agent-orchestrator-/internal/config"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
 const Version = "0.1.0"
 
 type Runner struct {
-	Out, Err  io.Writer
-	LookupEnv func(string) (string, bool)
-	runServer func(context.Context) error
+	Out, Err    io.Writer
+	In          io.Reader
+	LookupEnv   func(string) (string, bool)
+	runServer   func(context.Context) error
+	deployment  *config.Config
+	profilePath string
 }
 
 func (r Runner) Run(ctx context.Context, args []string) error {
@@ -36,7 +40,48 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	if r.LookupEnv == nil {
 		r.LookupEnv = os.LookupEnv
 	}
+	if r.In == nil {
+		r.In = os.Stdin
+	}
+	if len(args) > 0 && args[0] == "--config" {
+		if len(args) < 2 {
+			return errors.New("--config requires a path")
+		}
+		r.profilePath = args[1]
+		base := r.LookupEnv
+		path := r.profilePath
+		r.LookupEnv = func(k string) (string, bool) {
+			if k == config.EnvConfigFile {
+				return path, true
+			}
+			return base(k)
+		}
+		args = args[2:]
+	}
+	if len(args) > 0 && args[0] == "setup" {
+		return r.setup(ctx, args[1:])
+	}
+	lookup, profile, profileErr := config.ProfileLookup(r.LookupEnv)
+	if profileErr != nil && len(args) > 0 && args[0] != "help" && args[0] != "--help" && args[0] != "-h" && args[0] != "--version" && args[0] != "version" {
+		return profileErr
+	}
+	if profileErr == nil {
+		r.LookupEnv = lookup
+		cfg, err := config.LoadFromLookup(lookup)
+		if err != nil && len(args) > 0 && args[0] != "help" && args[0] != "--help" && args[0] != "-h" && args[0] != "version" && args[0] != "--version" {
+			return err
+		}
+		if err == nil {
+			if profile != nil {
+				cfg.ProviderProfiles = profile.Providers
+			}
+			r.deployment = &cfg
+		}
+	}
 	server := client.DefaultBaseURL
+	if profile != nil && r.deployment != nil {
+		server = "http://" + r.deployment.HTTPAddress
+	}
 	if value, ok := r.LookupEnv("ORCHESTRATOR_SERVER_URL"); ok && strings.TrimSpace(value) != "" {
 		server = strings.TrimSpace(value)
 	}
@@ -61,11 +106,18 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	if args[0] == "serve" {
 		return r.serve(ctx, args[1:])
 	}
+	if args[0] == "accept" {
+		return r.accept(ctx, args[1:])
+	}
 	apiClient, err := client.New(server)
 	if err != nil {
 		return err
 	}
 	switch args[0] {
+	case "start":
+		return r.start(ctx, apiClient, server, args[1:])
+	case "run":
+		return r.run(ctx, apiClient, args[1:])
 	case "task":
 		return r.task(ctx, apiClient, args[1:])
 	case "session":
@@ -75,7 +127,7 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	case "memory":
 		return r.memory(ctx, apiClient, args[1:])
 	case "doctor":
-		return r.doctor(ctx, apiClient)
+		return r.doctorOptions(ctx, apiClient, args[1:])
 	case "tui":
 		if len(args) != 1 {
 			return errors.New("usage: agent-orchestrator tui")
@@ -106,16 +158,23 @@ func (r Runner) serve(ctx context.Context, args []string) error {
 	if r.runServer != nil {
 		return r.runServer(ctx)
 	}
+	if r.deployment != nil {
+		return app.RunWithConfig(ctx, *r.deployment)
+	}
 	return app.Run(ctx)
 }
 
 func (r Runner) printHelp() {
 	fmt.Fprintln(r.Out, `Agent Orchestrator
 
-Usage: agent-orchestrator [--server URL] <command>
+Usage: agent-orchestrator [--config PATH] [--server URL] <command>
 
 Commands:
+  setup                         Guided provider and local deployment setup
+  start                         Start/check daemon, run doctor and launch TUI
   serve                         Start the orchestration HTTP server
+  run                           Run a task in a git worktree, then test the result
+  accept TASK_ID                Merge the result of a run and remove its worktree
   task create                   Create and start a task
   session get <session_id>      Show a session
   session cancel <session_id>  Interrupt a session
@@ -127,7 +186,8 @@ Commands:
   memory search                 Search memories
   memory archive <memory_id>    Archive a memory
   memory delete <memory_id>     Delete a memory explicitly
-  doctor                        Check server reachability
+  doctor [--probe=false]         Check server and provider readiness without a model request
+  doctor --test-model NAME --confirm-cost  Explicit real model test (possible charges)
   tui                           Open the interactive terminal dashboard
   version                       Show CLI version
 
@@ -229,6 +289,12 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 			return writeJSON(r.Out, s)
 		}
 		fmt.Fprintf(r.Out, "Session: %s\n\nProvider     %s\nStatus       %s\nCreated      %s\nUpdated      %s\n", s.ID, s.Provider, s.Status, s.CreatedAt.Format(time.RFC3339), s.UpdatedAt.Format(time.RFC3339))
+		if s.Error != nil {
+			fmt.Fprintf(r.Out, "Error        %s\n", s.Error.Message)
+		}
+		if s.Usage != nil {
+			fmt.Fprintf(r.Out, "Tokens       %s\n", usageText(*s.Usage))
+		}
 		if s.Status.Terminal() {
 			fmt.Fprintln(r.Out, "\nThis session is terminal.")
 		}
@@ -247,7 +313,7 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 		if result.AlreadyTerminal {
 			fmt.Fprintf(r.Out, "Session %s is already terminal (%s).\n", result.Session.ID, result.Session.Status)
 		} else {
-			fmt.Fprintf(r.Out, "Cancellation accepted for session %s (%s).\n", result.Session.ID, result.Session.Status)
+			fmt.Fprintf(r.Out, "Cancellation accepted for session %s; current status: %s. Provider acknowledgment: %s. Acceptance records the request, not termination.\n", result.Session.ID, result.Session.Status, acknowledgmentLabel(result.ProviderAcknowledgmentStatus))
 		}
 		return nil
 	case "logs":
@@ -277,6 +343,13 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 	}
 }
 
+func acknowledgmentLabel(status string) string {
+	if status == "" {
+		return "unknown"
+	}
+	return status
+}
+
 func (r Runner) provider(ctx context.Context, c *client.Client, args []string) error {
 	if len(args) < 1 || args[0] != "list" || len(args) > 2 || (len(args) == 2 && args[1] != "--json") {
 		return errors.New("usage: agent-orchestrator provider list [--json]")
@@ -291,7 +364,10 @@ func (r Runner) provider(ctx context.Context, c *client.Client, args []string) e
 	for _, item := range items {
 		status := "unavailable (not configured)"
 		if item.Available {
-			status = "available"
+			status = "registered; readiness unverified"
+			if item.Readiness != nil {
+				status = fmt.Sprintf("registered; auth=%s session=%s model=%s ready=%t", item.Readiness.Authentication.State, item.Readiness.Session.State, item.Readiness.Model.State, item.Readiness.Ready)
+			}
 		}
 		fmt.Fprintf(r.Out, "%-10s %s\n", item.Name, status)
 	}
@@ -304,8 +380,12 @@ func (r Runner) doctor(ctx context.Context, c *client.Client) error {
 	if err != nil {
 		return fmt.Errorf("server health check failed: %w", err)
 	}
-	fmt.Fprintf(r.Out, "Health: %s (HTTP process liveness; provider readiness is not checked)\n", response.Status)
-	return nil
+	fmt.Fprintf(r.Out, "Health: %s\n", response.Status)
+	report, err := c.Diagnostics(ctx, false)
+	if err != nil {
+		return fmt.Errorf("server is alive, but operational diagnostics are unavailable: %w", err)
+	}
+	return r.printDiagnostics(report)
 }
 
 func (r Runner) memory(ctx context.Context, c *client.Client, args []string) error {

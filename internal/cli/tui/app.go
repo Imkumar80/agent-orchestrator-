@@ -64,6 +64,7 @@ type Model struct {
 	keys          keyMap
 	help          help.Model
 	theme         theme
+	operations    operationsState
 }
 
 func NewModel(api taskAPI, server, version string) Model {
@@ -98,6 +99,15 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case operationsLoadedMsg:
+		if msg.id != m.operations.active {
+			return m, nil
+		}
+		m.operations.loading = false
+		m.operations.err = msg.err
+		m.operations.report = msg.report
+		m.operations.result = msg.result
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.help.SetWidth(msg.Width)
@@ -138,6 +148,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.taskForm.activeLoad = 0
 		m.taskForm.applyProviders(msg.providers, msg.err)
+		if msg.workspace != "" {
+			m.taskForm.directory.SetValue(msg.workspace)
+		}
 		return m, nil
 	case taskSubmittedMsg:
 		if m.screen != ScreenNewTask || msg.requestID != m.taskForm.activeSubmit {
@@ -191,6 +204,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.acceptCancelResult(msg)
 	case tea.KeyPressMsg:
+		if !m.showHelp && (m.screen == ScreenProviders || m.screen == ScreenDoctor || m.screen == ScreenSettings || m.screen == ScreenWorkspace || m.screen == ScreenHelp) {
+			return m.updateOperationsKey(msg.String())
+		}
 		if m.showHelp {
 			return m.updateKey(msg.String())
 		}
@@ -238,6 +254,9 @@ func (m Model) updateKey(key string) (Model, tea.Cmd) {
 			return m.openNewTask()
 		case ScreenSessions:
 			return m.openSessions()
+		case ScreenProviders, ScreenDoctor, ScreenSettings, ScreenWorkspace, ScreenHelp:
+			m.screen = navigation[m.cursor].Screen
+			return m, m.loadOperations(false)
 		default:
 			m.screen = navigation[m.cursor].Screen
 		}
@@ -257,6 +276,9 @@ func (m Model) updateKey(key string) (Model, tea.Cmd) {
 }
 
 func (m *Model) shutdownRequests() {
+	if m.operations.cancel != nil {
+		m.operations.cancel()
+	}
 	m.cancelSessionsRequest()
 	m.cancelDetailWork()
 	if m.taskForm.submitCancel != nil {
@@ -475,6 +497,9 @@ func (m Model) renderCompactNavigation(width int) string {
 }
 
 func (m Model) renderScreen(width int) string {
+	if m.screen == ScreenProviders || m.screen == ScreenDoctor || m.screen == ScreenSettings || m.screen == ScreenWorkspace || m.screen == ScreenHelp {
+		return m.renderOperations(width)
+	}
 	if m.screen == ScreenNewTask {
 		return m.taskForm.view(m.theme, width)
 	}
@@ -514,7 +539,7 @@ func (m Model) renderDashboard(width int) string {
 	}
 	available := 0
 	for _, provider := range m.providers {
-		if provider.Available {
+		if provider.Available && provider.Readiness != nil && provider.Readiness.Ready {
 			available++
 		}
 	}
@@ -590,6 +615,8 @@ func statusStyle(t theme, status domain.SessionStatus) lipgloss.Style {
 	case domain.SessionFailed:
 		return t.danger
 	case domain.SessionInterrupted:
+		return t.warning
+	case domain.SessionCancelling:
 		return t.warning
 	default:
 		return t.accent

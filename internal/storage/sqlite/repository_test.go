@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/migrations"
 )
 
 func TestOpenCreateGetAndRoundTrip(t *testing.T) {
@@ -160,8 +162,8 @@ func TestMigrationsRepeatWithoutDiscardingData(t *testing.T) {
 	if err := repo.db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 3 {
-		t.Fatalf("migration count = %d, want 3", count)
+	if count != 7 {
+		t.Fatalf("migration count = %d, want 7", count)
 	}
 	if _, err := repo.Get(context.Background(), session.ID); err != nil {
 		t.Fatalf("session lost after reapplying migrations: %v", err)
@@ -182,6 +184,74 @@ func TestMigrationsRepeatWithoutDiscardingData(t *testing.T) {
 	}
 	if _, err := reopened.GetMemory(context.Background(), memory.ID); err != nil {
 		t.Fatalf("memory lost after reopen: %v", err)
+	}
+}
+
+func TestCancellingMigrationPreservesExistingSessions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"0001_create_sessions.sql", "0002_create_daemon_lease.sql", "0003_create_memories.sql"} {
+		content, err := migrations.Files.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(content)); err != nil {
+			t.Fatalf("apply legacy migration %s: %v", name, err)
+		}
+		var version int
+		if _, err := fmt.Sscanf(name, "%04d_", &version); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)`, version, name, formatTime(time.Now())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy := validSession()
+	if _, err := db.Exec(`INSERT INTO sessions(id,task_id,provider,native_provider_session_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, legacy.ID, legacy.TaskID, legacy.Provider, "native-legacy", legacy.Status, formatTime(legacy.CreatedAt), formatTime(legacy.UpdatedAt)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memories(id,scope,scope_id,memory_type,content,source,confidence,importance,session_id,created_at,updated_at) VALUES('legacy-memory','session',?,'semantic','keep me','user',1,3,?,?,?)`, legacy.ID, legacy.ID, formatTime(legacy.CreatedAt), formatTime(legacy.UpdatedAt)); err != nil {
+		t.Fatalf("insert legacy session memory: %v", err)
+	}
+	if err := applyMigrations(context.Background(), db); err != nil {
+		t.Fatalf("apply cancelling migration to populated database: %v", err)
+	}
+	repo := &Repository{db: db}
+	got, err := repo.Get(context.Background(), legacy.ID)
+	if err != nil || got.Status != legacy.Status || got.NativeProviderSessionID != "native-legacy" {
+		t.Fatalf("legacy session after migration = %#v, %v", got, err)
+	}
+	var memoryContent string
+	if err := db.QueryRow(`SELECT content FROM memories WHERE id='legacy-memory'`).Scan(&memoryContent); err != nil || memoryContent != "keep me" {
+		t.Fatalf("legacy memory after migration = %q, %v", memoryContent, err)
+	}
+	cancelling := legacy
+	cancelling.Status = domain.SessionCancelling
+	cancelling.UpdatedAt = cancelling.UpdatedAt.Add(time.Second)
+	if err := repo.Update(context.Background(), cancelling); err != nil {
+		t.Fatalf("persist cancelling status after migration: %v", err)
+	}
+	var violations int
+	rows, err := db.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		violations++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if violations != 0 {
+		t.Fatalf("foreign key violations after migration = %d", violations)
 	}
 }
 
@@ -314,4 +384,29 @@ func validSession() domain.Session {
 func validMemory(id domain.MemoryID) domain.Memory {
 	now := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	return domain.Memory{ID: id, Scope: domain.MemoryScopeGlobal, Type: domain.MemorySemantic, Content: "SQLite repository architecture", Summary: "SQLite repository", Source: domain.MemorySourceUser, Confidence: 1, Importance: 3, Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now}
+}
+
+func TestTokenUsageRoundTripsAndStaysAbsentWhenUnreported(t *testing.T) {
+	repo := openTestRepository(t, filepath.Join(t.TempDir(), "usage.db"))
+	ctx := context.Background()
+	session := validSession()
+	if err := repo.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.Get(ctx, session.ID); err != nil || got.Usage != nil {
+		t.Fatalf("unreported usage = %+v, %v; want nil", got.Usage, err)
+	}
+	want := domain.TokenUsage{InputTokens: 10, CachedInputTokens: 8, CacheWriteInputTokens: 1, OutputTokens: 5, ReasoningOutputTokens: 2}
+	session.Usage = &want
+	if err := repo.Update(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Get(ctx, session.ID)
+	if err != nil || got.Usage == nil || *got.Usage != want {
+		t.Fatalf("Get() usage = %+v, %v", got.Usage, err)
+	}
+	listed, err := repo.List(ctx)
+	if err != nil || len(listed) != 1 || listed[0].Usage == nil || *listed[0].Usage != want {
+		t.Fatalf("List() = %+v, %v", listed, err)
+	}
 }

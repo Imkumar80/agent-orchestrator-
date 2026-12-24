@@ -2,11 +2,16 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 )
@@ -20,18 +25,55 @@ const (
 
 // Manager coordinates durable sessions with registered agent providers.
 type Manager struct {
-	repository ports.SessionRepository
-	registry   *providers.Registry
-	locks      *sessionLocker
-	lifecycle  *LifecycleManager
-	now        func() time.Time
-	newID      func() (domain.SessionID, error)
+	repository         ports.SessionRepository
+	registry           *providers.Registry
+	locks              *sessionLocker
+	lifecycle          *LifecycleManager
+	now                func() time.Time
+	newID              func() (domain.SessionID, error)
+	logger             *slog.Logger
+	observeMu          sync.Mutex
+	observed           map[domain.SessionID]*executionObservation
+	operationMu        sync.Mutex
+	operations         map[domain.SessionID]*sessionOperation
+	ackMu              sync.Mutex
+	acknowledged       map[domain.SessionID]bool
+	ackStatus          map[domain.SessionID]string
+	shutdownMu         sync.Mutex
+	stoppedDuringStart map[domain.SessionID]bool
+	startCancelMu      sync.Mutex
+	startCancelErrors  map[domain.SessionID]error
+}
+
+type executionObservation struct {
+	done     chan struct{}
+	once     sync.Once
+	ref      ports.SessionRef
+	outcome  error
+	usage    *domain.TokenUsage
+	lastErr  error
+	finished bool
+}
+
+type sessionOperation struct {
+	kind string
+	done chan struct{}
+	once sync.Once
 }
 
 // NewManager creates a session manager using the given repository and registry.
 func NewManager(repository ports.SessionRepository, registry *providers.Registry) (*Manager, error) {
+	return NewManagerWithLogger(repository, registry, slog.Default())
+}
+
+// NewManagerWithLogger creates a manager that reports asynchronous lifecycle
+// persistence failures through the application's logger.
+func NewManagerWithLogger(repository ports.SessionRepository, registry *providers.Registry, logger *slog.Logger) (*Manager, error) {
 	if repository == nil || registry == nil {
 		return nil, ErrInvalidDependency
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	locks := newSessionLocker()
 	now := func() time.Time { return time.Now().UTC() }
@@ -43,6 +85,8 @@ func NewManager(repository ports.SessionRepository, registry *providers.Registry
 		lifecycle:  lifecycle,
 		now:        now,
 		newID:      newSessionID,
+		logger:     logger,
+		observed:   make(map[domain.SessionID]*executionObservation), operations: make(map[domain.SessionID]*sessionOperation), acknowledged: make(map[domain.SessionID]bool), ackStatus: make(map[domain.SessionID]string), stoppedDuringStart: make(map[domain.SessionID]bool), startCancelErrors: make(map[domain.SessionID]error),
 	}, nil
 }
 
@@ -55,6 +99,9 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 		return domain.Session{}, err
 	}
 	if err := task.Validate(); err != nil {
+		return domain.Session{}, err
+	}
+	if _, err := m.continuation(ctx, task); err != nil {
 		return domain.Session{}, err
 	}
 	id, err := m.newID()
@@ -77,6 +124,48 @@ func (m *Manager) Create(ctx context.Context, task domain.Task) (domain.Session,
 		return domain.Session{}, fmt.Errorf("create session for task %q: %w", task.ID, err)
 	}
 	return session, nil
+}
+
+// continuation resolves the ended session a task continues, or returns nil when
+// the task starts a new conversation.
+func (m *Manager) continuation(ctx context.Context, task domain.Task) (*ports.Continuation, error) {
+	if task.ContinueSessionID == "" {
+		return nil, nil
+	}
+	if m.registry == nil {
+		return nil, ErrInvalidDependency
+	}
+	provider, err := m.registry.Get(task.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if !provider.Capabilities().Continuation {
+		return nil, fmt.Errorf("%w: provider %q cannot continue a session", ErrUnsupportedCapability, task.Provider)
+	}
+	previous, err := m.get(ctx, task.ContinueSessionID)
+	if err != nil {
+		return nil, err
+	}
+	if previous.Provider != task.Provider || previous.NativeProviderSessionID == "" {
+		return nil, fmt.Errorf("%w: session %q cannot be continued by provider %q", domain.ErrInvalidTask, previous.ID, task.Provider)
+	}
+	sessions, err := m.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions to continue %q: %w", previous.ID, err)
+	}
+	result := &ports.Continuation{NativeProviderSessionID: previous.NativeProviderSessionID}
+	for _, item := range sessions {
+		if item.Provider != previous.Provider || item.NativeProviderSessionID != previous.NativeProviderSessionID {
+			continue
+		}
+		if !item.Status.Terminal() {
+			return nil, fmt.Errorf("%w: session %q is still active", domain.ErrInvalidTransition, item.ID)
+		}
+		if item.Usage != nil {
+			result.PriorUsage = result.PriorUsage.Add(*item.Usage)
+		}
+	}
+	return result, nil
 }
 
 // CreateAndStart creates a durable session before starting its provider.
@@ -104,18 +193,60 @@ func (m *Manager) Start(ctx context.Context, id domain.SessionID, task domain.Ta
 
 // StartWithContext starts a session with optional provider-neutral memory references.
 func (m *Manager) StartWithContext(ctx context.Context, id domain.SessionID, task domain.Task, memoryContext string) (domain.Session, error) {
+	return m.start(ctx, id, task, memoryContext, nil)
+}
+
+// StartWithMemory starts a session with retrieved memory and records exactly
+// which records were supplied. Disabled memory leaves no trace.
+func (m *Manager) StartWithMemory(ctx context.Context, id domain.SessionID, task domain.Task, result memory.TaskContext) (domain.Session, error) {
+	if result.MaxBytes == 0 {
+		return m.start(ctx, id, task, result.Text, nil)
+	}
+	return m.start(ctx, id, task, result.Text, memoryTrace(result))
+}
+
+func memoryTrace(result memory.TaskContext) *domain.SessionMemoryTrace {
+	trace := &domain.SessionMemoryTrace{
+		Status:            "no_matches",
+		MaxBytes:          result.MaxBytes,
+		Truncated:         result.Truncated,
+		SuppliedToAdapter: result.Text != "",
+		Items:             make([]domain.SessionMemoryItem, 0, len(result.Results)),
+	}
+	if trace.SuppliedToAdapter {
+		trace.Status = "supplied"
+	} else if result.Truncated {
+		trace.Status = "over_budget"
+	}
+	for i, item := range result.Results {
+		trace.Items = append(trace.Items, domain.SessionMemoryItem{
+			ID: item.Memory.ID, Content: item.Memory.Content, Metadata: json.RawMessage(item.Memory.Metadata),
+			Reasons: item.Reasons, Score: item.Score, Order: i + 1,
+		})
+	}
+	return trace
+}
+
+func (m *Manager) start(ctx context.Context, id domain.SessionID, task domain.Task, memoryContext string, trace *domain.SessionMemoryTrace) (domain.Session, error) {
 	if m == nil || m.repository == nil || m.registry == nil {
 		return domain.Session{}, ErrInvalidDependency
 	}
 	if err := task.Validate(); err != nil {
 		return domain.Session{}, err
 	}
+	continuation, err := m.continuation(ctx, task)
+	if err != nil {
+		return domain.Session{}, err
+	}
 	unlock, err := m.locks.acquire(ctx, id)
 	if err != nil {
 		return domain.Session{}, fmt.Errorf("lock session %q for start: %w", id, err)
 	}
-	defer unlock()
-
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	session, err := m.get(ctx, id)
 	if err != nil {
 		return domain.Session{}, err
@@ -132,28 +263,40 @@ func (m *Manager) StartWithContext(ctx context.Context, id domain.SessionID, tas
 
 	starting, err := m.lifecycle.transitionLocked(ctx, session, domain.SessionStarting, nil, nil)
 	if err != nil {
+		unlock()
+		unlock = nil
 		return session, err
 	}
+	m.operationMu.Lock()
+	op := &sessionOperation{kind: "start", done: make(chan struct{})}
+	m.operations[id] = op
+	m.operationMu.Unlock()
+	defer m.finishOperation(id, op)
+	unlock()
+	unlock = nil
 	provider, err := m.registry.Get(starting.Provider)
 	if err != nil {
 		cause := fmt.Errorf("resolve provider %q: %w", starting.Provider, err)
-		return m.failLocked(ctx, starting, cause, errorCodeProviderUnavailable,
-			fmt.Sprintf("provider %q is unavailable", starting.Provider))
+		return m.failIfStarting(ctx, starting.ID, cause, errorCodeProviderUnavailable, fmt.Sprintf("provider %q is unavailable", starting.Provider))
 	}
 
-	ref, startErr := provider.Start(ctx, ports.StartRequest{SessionID: starting.ID, Task: task, MemoryContext: memoryContext})
+	if trace != nil {
+		if err := m.repository.SaveMemoryTrace(ctx, starting.ID, *trace); err != nil {
+			m.logger.Warn("could not save session memory trace", "session_id", starting.ID, "error", err)
+		}
+	}
+	ref, startErr := provider.Start(ctx, ports.StartRequest{SessionID: starting.ID, Task: task, MemoryContext: memoryContext, Continue: continuation})
 	if startErr != nil {
 		cleanupRef := ports.SessionRef{
 			SessionID:               starting.ID,
 			NativeProviderSessionID: ref.NativeProviderSessionID,
 		}
-		cleanupErr := provider.Close(ctx, cleanupRef)
+		cleanupErr := closeProviderForCleanup(ctx, provider, cleanupRef)
 		cause := fmt.Errorf("start provider %q: %w", starting.Provider, startErr)
 		if cleanupErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("clean up failed provider start: %w", cleanupErr))
 		}
-		return m.failLocked(ctx, starting, cause, errorCodeProviderStartFailed,
-			fmt.Sprintf("provider %q failed to start the session", starting.Provider))
+		return m.failIfStarting(ctx, starting.ID, cause, errorCodeProviderStartFailed, fmt.Sprintf("provider %q failed to start the session", starting.Provider))
 	}
 	if ref.SessionID != starting.ID {
 		cause := fmt.Errorf("%w: got session ID %q, want %q", ErrInvalidProviderSession, ref.SessionID, starting.ID)
@@ -161,36 +304,165 @@ func (m *Manager) StartWithContext(ctx context.Context, id domain.SessionID, tas
 			SessionID:               starting.ID,
 			NativeProviderSessionID: ref.NativeProviderSessionID,
 		}
-		cleanupErr := provider.Close(ctx, cleanupRef)
+		cleanupErr := closeProviderForCleanup(ctx, provider, cleanupRef)
 		if cleanupErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("clean up invalid provider session: %w", cleanupErr))
 		}
-		return m.failLocked(ctx, starting, cause, errorCodeInvalidProviderSession,
-			"provider returned a session reference with a mismatched session ID")
+		return m.failIfStarting(ctx, starting.ID, cause, errorCodeInvalidProviderSession, "provider returned a session reference with a mismatched session ID")
 	}
 
-	running, err := m.lifecycle.transitionLocked(ctx, starting, domain.SessionRunning, nil, func(updated *domain.Session) {
-		updated.NativeProviderSessionID = ref.NativeProviderSessionID
-	})
+	unlock, err = m.locks.acquire(context.Background(), id)
 	if err != nil {
-		cleanupErr := provider.Close(ctx, ref)
-		if cleanupErr == nil {
-			failed, failureErr := m.lifecycle.transitionLocked(ctx, starting, domain.SessionFailed,
-				&domain.ErrorInfo{
-					Code:    errorCodeSessionPersistFailed,
-					Message: "could not persist the provider-started session",
-				}, nil)
-			if failureErr == nil {
-				return failed, err
-			}
-			return starting, errors.Join(err, failureErr)
+		_ = closeProviderForCleanup(ctx, provider, ref)
+		return starting, err
+	}
+	current, getErr := m.get(context.Background(), id)
+	if getErr != nil {
+		unlock()
+		_ = closeProviderForCleanup(ctx, provider, ref)
+		return starting, getErr
+	}
+	if current.Status == domain.SessionStarting {
+		current, err = m.lifecycle.transitionLocked(context.Background(), current, domain.SessionRunning, nil, func(updated *domain.Session) { updated.NativeProviderSessionID = ref.NativeProviderSessionID })
+	} else if current.Status == domain.SessionCancelling {
+		current, err = m.persistNativeRefLocked(context.Background(), current, ref.NativeProviderSessionID)
+	}
+	lateTerminal := current.Status.Terminal()
+	unlock()
+	unlock = nil
+	if err != nil {
+		cleanupErr := closeProviderForCleanup(ctx, provider, ref)
+		if cleanupErr == nil && current.Status == domain.SessionCancelling {
+			terminal, terminalErr := m.finishCancellation(context.Background(), id)
+			return terminal, errors.Join(err, terminalErr)
 		}
-		return starting, errors.Join(err, fmt.Errorf("clean up unpersisted provider session: %w", cleanupErr))
+		if cleanupErr == nil && current.Status == domain.SessionStarting {
+			failed, failureErr := m.failLocked(context.Background(), current, err, errorCodeSessionPersistFailed, "could not persist the provider-started session")
+			return failed, failureErr
+		}
+		return current, errors.Join(err, cleanupErr)
+	}
+	if lateTerminal {
+		cleanupErr := closeProviderForCleanup(ctx, provider, ref)
+		return current, cleanupErr
 	}
 	if waiter, ok := provider.(ports.AgentExecutionWaiter); ok {
-		go m.observeExecution(ctx, waiter, ref)
+		observation := &executionObservation{done: make(chan struct{}), ref: ref}
+		m.observeMu.Lock()
+		if m.observed[ref.SessionID] == nil {
+			m.observed[ref.SessionID] = observation
+		}
+		m.observeMu.Unlock()
+		go m.observeExecution(context.Background(), waiter, ref)
 	}
-	return running, nil
+	if current.Status == domain.SessionCancelling {
+		var stopErr error
+		if current.Error != nil && current.Error.Code == "application_shutdown" {
+			stopErr = closeProviderForCleanup(ctx, provider, ref)
+			if stopErr == nil {
+				m.shutdownMu.Lock()
+				m.stoppedDuringStart[id] = true
+				m.shutdownMu.Unlock()
+			}
+		} else if requester, ok := provider.(ports.AgentInterruptRequester); ok {
+			stopErr = requester.RequestInterrupt(ctx, ref)
+			if stopErr == nil {
+				m.recordAcknowledgement(id, "acknowledged")
+			}
+		} else {
+			stopErr = provider.Interrupt(ctx, ref)
+			if stopErr == nil {
+				m.recordAcknowledgement(id, "acknowledged")
+			}
+		}
+		if stopErr != nil && current.Error != nil && current.Error.Code == "user_cancelled" {
+			status := "rejected"
+			if errors.Is(stopErr, context.DeadlineExceeded) {
+				status = "timed_out"
+			} else if errors.Is(stopErr, context.Canceled) {
+				status = "unknown"
+			}
+			m.recordAcknowledgement(id, status)
+		}
+		if stopErr != nil && current.Error != nil && current.Error.Code == "user_cancelled" && !errors.Is(stopErr, context.Canceled) && !errors.Is(stopErr, context.DeadlineExceeded) {
+			_, rollbackErr := m.rollbackCancellation(context.Background(), id, domain.SessionRunning)
+			stopErr = errors.Join(stopErr, rollbackErr)
+		}
+		if current.Error != nil && current.Error.Code == "user_cancelled" {
+			m.startCancelMu.Lock()
+			m.startCancelErrors[id] = stopErr
+			m.startCancelMu.Unlock()
+		}
+		if stopErr != nil {
+			return current, fmt.Errorf("provider started after cancellation; stop request failed: %w", stopErr)
+		}
+		if _, hasWaiter := provider.(ports.AgentExecutionWaiter); !hasWaiter {
+			current, err = m.finishCancellation(context.Background(), id)
+		}
+	}
+	m.finishOperation(id, op)
+	return current, err
+}
+
+func (m *Manager) finishOperation(id domain.SessionID, op *sessionOperation) {
+	op.once.Do(func() {
+		m.operationMu.Lock()
+		if m.operations[id] == op {
+			delete(m.operations, id)
+		}
+		close(op.done)
+		m.operationMu.Unlock()
+	})
+}
+
+func (m *Manager) waitOperation(ctx context.Context, id domain.SessionID) error {
+	m.operationMu.Lock()
+	op := m.operations[id]
+	m.operationMu.Unlock()
+	if op == nil {
+		return nil
+	}
+	select {
+	case <-op.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) operationInProgress(id domain.SessionID) bool {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	return m.operations[id] != nil
+}
+
+func (m *Manager) failIfStarting(ctx context.Context, id domain.SessionID, cause error, code, message string) (domain.Session, error) {
+	u, err := m.locks.acquire(context.Background(), id)
+	if err != nil {
+		return domain.Session{}, errors.Join(cause, err)
+	}
+	defer u()
+	current, err := m.get(context.Background(), id)
+	if err != nil {
+		return domain.Session{}, errors.Join(cause, err)
+	}
+	if current.Status != domain.SessionStarting && current.Status != domain.SessionCancelling {
+		return current, cause
+	}
+	return m.failLocked(context.Background(), current, cause, code, message)
+}
+
+func (m *Manager) persistNativeRefLocked(ctx context.Context, current domain.Session, native string) (domain.Session, error) {
+	updated := current
+	updated.NativeProviderSessionID = native
+	updated.UpdatedAt = orderedSessionTime(m.now(), current.UpdatedAt)
+	if err := updated.Validate(); err != nil {
+		return current, err
+	}
+	if err := m.repository.Update(ctx, updated); err != nil {
+		return current, fmt.Errorf("persist provider session reference: %w", err)
+	}
+	return updated, nil
 }
 
 // observeExecution persists a provider's exit outcome without depending on
@@ -198,32 +470,109 @@ func (m *Manager) StartWithContext(ctx context.Context, id domain.SessionID, tas
 // waiter capability retain the existing lifecycle behavior.
 func (m *Manager) observeExecution(ctx context.Context, waiter ports.AgentExecutionWaiter, ref ports.SessionRef) {
 	err := waiter.Wait(ctx, ref)
-	if ctx.Err() != nil {
+	var usage *domain.TokenUsage
+	if reporter, ok := waiter.(ports.AgentUsageReporter); ok {
+		if reported, found := reporter.Usage(ref); found {
+			usage = &reported
+		}
+	}
+	m.observeMu.Lock()
+	observation := m.observed[ref.SessionID]
+	if observation != nil {
+		observation.outcome = err
+		observation.usage = usage
+		observation.finished = true
+	}
+	m.observeMu.Unlock()
+	var persistErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		observeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		persistErr = m.persistObservedOutcome(observeCtx, ref.SessionID, err, usage)
+		cancel()
+		if persistErr == nil {
+			m.observeMu.Lock()
+			delete(m.observed, ref.SessionID)
+			m.observeMu.Unlock()
+			break
+		}
+		m.logger.Warn("asynchronous session outcome persistence attempt failed", "session_id", ref.SessionID, "attempt", attempt+1, "error", persistErr)
+		if attempt < 2 {
+			time.Sleep(time.Duration(25<<attempt) * time.Millisecond)
+		}
+	}
+	if persistErr != nil {
+		m.observeMu.Lock()
+		if observation != nil {
+			observation.lastErr = persistErr
+			observation.once.Do(func() { close(observation.done) })
+		}
+		m.observeMu.Unlock()
+		m.logger.Error("could not persist asynchronous session outcome after bounded retries; outcome retained for reconciliation", "session_id", ref.SessionID, "error", persistErr)
 		return
 	}
-	unlock, lockErr := m.locks.acquire(ctx, ref.SessionID)
+	if observation != nil {
+		observation.once.Do(func() { close(observation.done) })
+	}
+}
+
+func (m *Manager) persistObservedOutcome(ctx context.Context, id domain.SessionID, err error, usage *domain.TokenUsage) error {
+	u, lockErr := m.locks.acquire(ctx, id)
 	if lockErr != nil {
-		return
+		return lockErr
 	}
-	defer unlock()
-	current, getErr := m.get(ctx, ref.SessionID)
-	if getErr != nil || current.Status.Terminal() {
-		return
+	defer u()
+	current, getErr := m.get(ctx, id)
+	if getErr != nil {
+		return getErr
+	}
+	if current.Status.Terminal() {
+		return nil
 	}
 	next := domain.SessionCompleted
 	var failure *domain.ErrorInfo
 	if errors.Is(err, context.Canceled) {
-		next = domain.SessionInterrupted
+		if current.Status == domain.SessionCancelling && current.Error != nil {
+			next = domain.SessionInterrupted
+			failure = current.Error
+		} else {
+			next = domain.SessionFailed
+			failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: "provider execution stopped without a recorded cancellation request"}
+		}
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		next = domain.SessionFailed
+		failure = &domain.ErrorInfo{Code: "provider_execution_timeout", Message: "provider execution exceeded its time limit"}
 	} else if err != nil {
 		next = domain.SessionFailed
-		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: "provider execution exited with an error; inspect the session events for details"}
+		message := "provider execution exited with an error; inspect the session events for details"
+		var reason ports.ProviderFailureReason
+		if errors.As(err, &reason) {
+			if value := boundedFailureReason(reason.ProviderFailureReason()); value != "" {
+				message += ": " + value
+			}
+		}
+		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: message}
 	}
-	if _, transitionErr := m.lifecycle.transitionLocked(ctx, current, next, failure, nil); transitionErr != nil {
-		// The session can become terminal through a concurrent interrupt/close.
-		// A failed persistence attempt is observable by the repository and leaves
-		// recovery to reconcile the still-nonterminal persisted state.
-		return
+	_, err = m.lifecycle.transitionLocked(ctx, current, next, failure, func(updated *domain.Session) { updated.Usage = usage })
+	if err == nil {
+		m.clearShutdownStart(id)
 	}
+	return err
+}
+
+func boundedFailureReason(reason string) string {
+	reason = strings.ToValidUTF8(reason, "�")
+	reason = strings.TrimSpace(reason)
+	runes := []rune(reason)
+	if len(runes) > 500 {
+		reason = string(runes[:500])
+	}
+	return reason
+}
+
+func (m *Manager) clearShutdownStart(id domain.SessionID) {
+	m.shutdownMu.Lock()
+	delete(m.stoppedDuringStart, id)
+	m.shutdownMu.Unlock()
 }
 
 // Get retrieves a validated session snapshot.
@@ -231,7 +580,48 @@ func (m *Manager) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	if m == nil || m.repository == nil {
 		return domain.Session{}, ErrInvalidDependency
 	}
-	return m.get(ctx, id)
+	m.observeMu.Lock()
+	observation := m.observed[id]
+	finished := observation != nil && observation.finished
+	var outcome error
+	var usage *domain.TokenUsage
+	if observation != nil {
+		outcome = observation.outcome
+		usage = observation.usage
+	}
+	m.observeMu.Unlock()
+	if finished {
+		reconcileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := m.persistObservedOutcome(reconcileCtx, id, outcome, usage)
+		cancel()
+		if err == nil {
+			m.observeMu.Lock()
+			if m.observed[id] == observation {
+				delete(m.observed, id)
+			}
+			m.observeMu.Unlock()
+		} else {
+			m.observeMu.Lock()
+			if m.observed[id] == observation {
+				observation.lastErr = err
+			}
+			m.observeMu.Unlock()
+			m.logger.Error("could not reconcile retained provider outcome", "session_id", id, "error", err)
+		}
+	}
+	current, err := m.get(ctx, id)
+	if err != nil || current.Status.Terminal() || m.registry == nil {
+		return current, err
+	}
+	// Usage so far, for callers that watch a running session. It is not saved.
+	if provider, err := m.registry.Get(current.Provider); err == nil {
+		if reporter, ok := provider.(ports.AgentUsageReporter); ok {
+			if usage, found := reporter.Usage(providerSessionRef(current)); found {
+				current.Usage = &usage
+			}
+		}
+	}
+	return current, nil
 }
 
 // List returns persisted session snapshots when the configured repository
@@ -261,7 +651,12 @@ func (m *Manager) Interrupt(ctx context.Context, id domain.SessionID) (domain.Se
 	if err != nil {
 		return domain.Session{}, fmt.Errorf("lock session %q for interrupt: %w", id, err)
 	}
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
 
 	session, err := m.get(ctx, id)
 	if err != nil {
@@ -270,7 +665,13 @@ func (m *Manager) Interrupt(ctx context.Context, id domain.SessionID) (domain.Se
 	if session.Status == domain.SessionInterrupted {
 		return session, nil
 	}
-	if session.Status != domain.SessionRunning && session.Status != domain.SessionWaitingForInput {
+	if session.Status == domain.SessionCancelling {
+		unlock()
+		locked = false
+		return session, nil
+	}
+	starting := session.Status == domain.SessionStarting
+	if !starting && session.Status != domain.SessionRunning && session.Status != domain.SessionWaitingForInput {
 		return session, fmt.Errorf("%w: cannot interrupt session %q from %q", domain.ErrInvalidTransition, id, session.Status)
 	}
 	provider, err := m.registry.Get(session.Provider)
@@ -280,10 +681,205 @@ func (m *Manager) Interrupt(ctx context.Context, id domain.SessionID) (domain.Se
 	if !provider.Capabilities().Interruption {
 		return session, fmt.Errorf("%w: provider %q cannot interrupt", ErrUnsupportedCapability, session.Provider)
 	}
-	if err := provider.Interrupt(ctx, providerSessionRef(session)); err != nil {
-		return session, fmt.Errorf("interrupt provider session %q: %w", id, err)
+	requester, asynchronous := provider.(ports.AgentInterruptRequester)
+	if asynchronous {
+		if _, hasWaiter := provider.(ports.AgentExecutionWaiter); !hasWaiter {
+			return session, errors.New("asynchronous interrupt provider must implement AgentExecutionWaiter")
+		}
 	}
-	return m.lifecycle.transitionLocked(ctx, session, domain.SessionInterrupted, nil, nil)
+	previous := session.Status
+	info := &domain.ErrorInfo{Code: "user_cancelled", Message: "user requested execution cancellation"}
+	cancelling, err := m.lifecycle.transitionLocked(ctx, session, domain.SessionCancelling, info, nil)
+	if err != nil {
+		return session, err
+	}
+	unlock()
+	locked = false
+	if starting || m.operationInProgress(id) {
+		if err := m.waitOperation(ctx, id); err != nil {
+			return m.get(context.Background(), id)
+		}
+		cancelling, err = m.get(ctx, id)
+		if err != nil {
+			return domain.Session{}, err
+		}
+		if cancelling.Status.Terminal() {
+			return cancelling, nil
+		}
+		if starting {
+			previous = domain.SessionRunning
+			m.startCancelMu.Lock()
+			startErr, hasStartResult := m.startCancelErrors[id]
+			delete(m.startCancelErrors, id)
+			m.startCancelMu.Unlock()
+			if hasStartResult {
+				if startErr == nil {
+					return m.waitForObservedOutcome(ctx, id)
+				}
+				if errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded) {
+					return m.get(context.Background(), id)
+				}
+				return cancelling, fmt.Errorf("request cancellation after startup for session %q: %w", id, startErr)
+			}
+		}
+		m.ackMu.Lock()
+		acknowledged := m.acknowledged[id]
+		m.ackMu.Unlock()
+		if acknowledged {
+			return m.waitForObservedOutcome(ctx, id)
+		}
+	}
+
+	ref := providerSessionRef(cancelling)
+	if asynchronous {
+		if err := requester.RequestInterrupt(ctx, ref); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				status := "unknown"
+				if errors.Is(err, context.DeadlineExceeded) {
+					status = "timed_out"
+				}
+				m.recordAcknowledgement(id, status)
+				m.logger.Warn("provider cancellation request outcome is uncertain", "session_id", id, "error", err)
+				return m.get(context.Background(), id)
+			}
+			m.recordAcknowledgement(id, "rejected")
+			rolledBack, rollbackErr := m.rollbackCancellation(ctx, id, previous)
+			if rolledBack.Status.Terminal() {
+				return rolledBack, nil
+			}
+			if rollbackErr != nil {
+				m.logger.Error("could not roll back rejected cancellation", "session_id", id, "error", rollbackErr)
+				return rolledBack, errors.Join(fmt.Errorf("request cancellation for session %q: %w", id, err), rollbackErr)
+			}
+			return rolledBack, fmt.Errorf("request cancellation for session %q: %w", id, err)
+		}
+		m.recordAcknowledgement(id, "acknowledged")
+		return m.waitForObservedOutcome(ctx, id)
+	}
+
+	// Legacy providers implement a blocking Interrupt: success confirms that
+	// their execution has stopped. Do not hold the session lock across it.
+	if err := provider.Interrupt(ctx, ref); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			status := "unknown"
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = "timed_out"
+			}
+			m.recordAcknowledgement(id, status)
+			return m.get(context.Background(), id)
+		}
+		m.recordAcknowledgement(id, "rejected")
+		rolledBack, rollbackErr := m.rollbackCancellation(ctx, id, previous)
+		if rolledBack.Status.Terminal() {
+			return rolledBack, nil
+		}
+		if rollbackErr != nil {
+			m.logger.Error("could not roll back rejected cancellation", "session_id", id, "error", rollbackErr)
+			return rolledBack, errors.Join(fmt.Errorf("interrupt provider session %q: %w", id, err), rollbackErr)
+		}
+		return rolledBack, fmt.Errorf("interrupt provider session %q: %w", id, err)
+	}
+	m.recordAcknowledgement(id, "acknowledged")
+	if _, hasWaiter := provider.(ports.AgentExecutionWaiter); hasWaiter {
+		return m.waitForObservedOutcome(ctx, id)
+	}
+	return m.finishCancellation(ctx, id)
+}
+
+// InterruptWithAcknowledgement preserves Interrupt's API while exposing the
+// provider acknowledgement separately from the durable lifecycle status.
+func (m *Manager) InterruptWithAcknowledgement(ctx context.Context, id domain.SessionID) (domain.Session, *bool, error) {
+	s, acknowledged, _, err := m.InterruptWithDetails(ctx, id)
+	if err != nil {
+		return s, nil, err
+	}
+	return s, acknowledged, err
+}
+
+// InterruptWithDetails also reports whether provider acknowledgement timed out
+// or remains unknown; it does not change the durable session state contract.
+func (m *Manager) InterruptWithDetails(ctx context.Context, id domain.SessionID) (domain.Session, *bool, string, error) {
+	s, err := m.Interrupt(ctx, id)
+	m.ackMu.Lock()
+	value, exists := m.acknowledged[id]
+	status := m.ackStatus[id]
+	m.ackMu.Unlock()
+	if status == "" {
+		status = "unknown"
+	}
+	if exists {
+		return s, &value, status, err
+	}
+	return s, nil, status, err
+}
+
+func (m *Manager) recordAcknowledgement(id domain.SessionID, status string) {
+	m.ackMu.Lock()
+	defer m.ackMu.Unlock()
+	m.ackStatus[id] = status
+	if status == "acknowledged" {
+		m.acknowledged[id] = true
+	} else if status == "rejected" {
+		m.acknowledged[id] = false
+	}
+}
+
+func (m *Manager) waitForObservedOutcome(ctx context.Context, id domain.SessionID) (domain.Session, error) {
+	m.observeMu.Lock()
+	observation := m.observed[id]
+	m.observeMu.Unlock()
+	if observation == nil {
+		return m.get(ctx, id)
+	}
+	select {
+	case <-observation.done:
+		return m.get(ctx, id)
+	case <-ctx.Done():
+		return m.get(context.Background(), id)
+	}
+}
+
+func (m *Manager) rollbackCancellation(ctx context.Context, id domain.SessionID, previous domain.SessionStatus) (domain.Session, error) {
+	unlock, err := m.locks.acquire(ctx, id)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("lock session %q to roll back cancellation: %w", id, err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	current, err := m.get(ctx, id)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	if current.Status != domain.SessionCancelling {
+		return current, nil
+	}
+	updated := current
+	updated.Error = nil
+	result, err := m.lifecycle.transitionLocked(ctx, updated, previous, nil, nil)
+	if err != nil {
+		return current, fmt.Errorf("restore session %q after rejected cancellation: %w", id, err)
+	}
+	return result, nil
+}
+
+func (m *Manager) finishCancellation(ctx context.Context, id domain.SessionID) (domain.Session, error) {
+	unlock, err := m.locks.acquire(ctx, id)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	defer unlock()
+	current, err := m.get(ctx, id)
+	if err != nil || current.Status.Terminal() {
+		return current, err
+	}
+	if current.Status != domain.SessionCancelling {
+		return current, fmt.Errorf("%w: session %q left cancelling state", domain.ErrInvalidTransition, id)
+	}
+	return m.lifecycle.transitionLocked(ctx, current, domain.SessionInterrupted, current.Error, nil)
 }
 
 // Resume resumes a waiting, nonterminal provider session when the provider
@@ -296,25 +892,43 @@ func (m *Manager) Resume(ctx context.Context, id domain.SessionID) (domain.Sessi
 	if err != nil {
 		return domain.Session{}, fmt.Errorf("lock session %q for resume: %w", id, err)
 	}
-	defer unlock()
 
 	session, err := m.get(ctx, id)
 	if err != nil {
+		unlock()
 		return domain.Session{}, err
 	}
 	if session.Status == domain.SessionRunning {
+		unlock()
 		return session, nil
 	}
 	if session.Status != domain.SessionWaitingForInput {
+		unlock()
 		return session, fmt.Errorf("%w: cannot resume session %q from %q", domain.ErrInvalidTransition, id, session.Status)
 	}
 	provider, err := m.registry.Get(session.Provider)
 	if err != nil {
+		unlock()
 		return session, fmt.Errorf("resolve provider %q for resume: %w", session.Provider, err)
 	}
 	if !provider.Capabilities().Resume {
+		unlock()
 		return session, fmt.Errorf("%w: provider %q cannot resume", ErrUnsupportedCapability, session.Provider)
 	}
+	m.operationMu.Lock()
+	if existing := m.operations[id]; existing != nil {
+		m.operationMu.Unlock()
+		unlock()
+		if err := m.waitOperation(ctx, id); err != nil {
+			return domain.Session{}, err
+		}
+		return m.get(ctx, id)
+	}
+	op := &sessionOperation{kind: "resume", done: make(chan struct{})}
+	m.operations[id] = op
+	m.operationMu.Unlock()
+	unlock()
+	defer m.finishOperation(id, op)
 
 	ref, err := provider.Resume(ctx, providerSessionRef(session))
 	if err != nil {
@@ -326,24 +940,46 @@ func (m *Manager) Resume(ctx context.Context, id domain.SessionID) (domain.Sessi
 			SessionID:               session.ID,
 			NativeProviderSessionID: ref.NativeProviderSessionID,
 		}
-		if cleanupErr := provider.Interrupt(ctx, cleanupRef); cleanupErr != nil {
+		if cleanupErr := provider.Interrupt(context.WithoutCancel(ctx), cleanupRef); cleanupErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("interrupt invalid resumed provider session: %w", cleanupErr))
 		}
 		return session, cause
 	}
-	running, err := m.lifecycle.transitionLocked(ctx, session, domain.SessionRunning, nil, func(updated *domain.Session) {
-		if ref.NativeProviderSessionID != "" {
-			updated.NativeProviderSessionID = ref.NativeProviderSessionID
-		}
-	})
+	unlock, err = m.locks.acquire(context.Background(), id)
 	if err != nil {
-		cleanupErr := provider.Interrupt(ctx, ref)
+		_ = provider.Interrupt(context.WithoutCancel(ctx), ref)
+		return session, err
+	}
+	current, err := m.get(context.Background(), id)
+	var running domain.Session
+	if err == nil && current.Status == domain.SessionWaitingForInput {
+		running, err = m.lifecycle.transitionLocked(context.Background(), current, domain.SessionRunning, nil, func(updated *domain.Session) {
+			if ref.NativeProviderSessionID != "" {
+				updated.NativeProviderSessionID = ref.NativeProviderSessionID
+			}
+		})
+	} else if err == nil && current.Status == domain.SessionCancelling {
+		running, err = m.persistNativeRefLocked(context.Background(), current, ref.NativeProviderSessionID)
+	} else if err == nil {
+		running = current
+	}
+	unlock()
+	if err != nil {
+		cleanupErr := provider.Interrupt(context.WithoutCancel(ctx), ref)
 		if cleanupErr != nil {
 			return session, errors.Join(err, fmt.Errorf("interrupt unpersisted resumed session: %w", cleanupErr))
 		}
 		return session, err
 	}
-	return running, nil
+	if waiter, ok := provider.(ports.AgentExecutionWaiter); ok {
+		m.observeMu.Lock()
+		if m.observed[id] == nil {
+			m.observed[id] = &executionObservation{done: make(chan struct{}), ref: ref}
+		}
+		m.observeMu.Unlock()
+		go m.observeExecution(context.Background(), waiter, ref)
+	}
+	return running, err
 }
 
 // Close releases provider resources. A nonterminal session becomes interrupted
@@ -356,7 +992,12 @@ func (m *Manager) Close(ctx context.Context, id domain.SessionID) error {
 	if err != nil {
 		return fmt.Errorf("lock session %q for close: %w", id, err)
 	}
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
 
 	session, err := m.get(ctx, id)
 	if err != nil {
@@ -366,17 +1007,82 @@ func (m *Manager) Close(ctx context.Context, id domain.SessionID) error {
 		_, err := m.lifecycle.transitionLocked(ctx, session, domain.SessionInterrupted, nil, nil)
 		return err
 	}
+	if session.Status.Terminal() {
+		unlock()
+		locked = false
+		return nil
+	}
 	provider, err := m.registry.Get(session.Provider)
 	if err != nil {
 		return fmt.Errorf("resolve provider %q for close: %w", session.Provider, err)
 	}
-	if err := provider.Close(ctx, providerSessionRef(session)); err != nil {
-		return fmt.Errorf("close provider session %q: %w", id, err)
+	previous := session.Status
+	wasStarting := session.Status == domain.SessionStarting
+	operationPending := m.operationInProgress(id)
+	cancelling := session
+	if session.Status != domain.SessionCancelling {
+		info := &domain.ErrorInfo{Code: "application_shutdown", Message: "application shutdown requested execution stop"}
+		cancelling, err = m.lifecycle.transitionLocked(ctx, session, domain.SessionCancelling, info, nil)
+		if err != nil {
+			return err
+		}
 	}
-	if session.Status.Terminal() {
+	unlock()
+	locked = false
+	if wasStarting || operationPending {
+		if err := m.waitOperation(ctx, id); err != nil {
+			return fmt.Errorf("wait for in-flight provider operation during close: %w", err)
+		}
+	}
+	// Always reload after coordination: the operation may have finished and
+	// removed its reservation immediately before the check above.
+	refreshUnlock, err := m.locks.acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	cancelling, err = m.get(ctx, id)
+	refreshUnlock()
+	if err != nil {
+		return err
+	}
+	if cancelling.Status.Terminal() {
+		m.clearShutdownStart(id)
 		return nil
 	}
-	_, err = m.lifecycle.transitionLocked(ctx, session, domain.SessionInterrupted, nil, nil)
+	if cancelling.NativeProviderSessionID == "" {
+		return errors.New("cannot close provider execution without its persisted native session reference; session remains cancelling")
+	}
+	m.shutdownMu.Lock()
+	stoppedByStart := m.stoppedDuringStart[id]
+	m.shutdownMu.Unlock()
+	if stoppedByStart {
+		if _, hasWaiter := provider.(ports.AgentExecutionWaiter); hasWaiter {
+			_, err = m.waitForObservedOutcome(ctx, id)
+			return err
+		}
+		m.clearShutdownStart(id)
+		return nil
+	}
+	if err := provider.Close(ctx, providerSessionRef(cancelling)); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("close provider session %q: %w", id, err)
+		}
+		var rollbackErr error
+		// A failed close during startup does not establish whether the newly
+		// started execution is still active, so retain cancellation intent.
+		if !wasStarting && previous != domain.SessionCancelling {
+			_, rollbackErr = m.rollbackCancellation(ctx, id, previous)
+		}
+		if rollbackErr != nil {
+			m.logger.Error("could not roll back shutdown cancellation", "session_id", id, "error", rollbackErr)
+		}
+		return errors.Join(fmt.Errorf("close provider session %q: %w", id, err), rollbackErr)
+	}
+	if _, hasWaiter := provider.(ports.AgentExecutionWaiter); hasWaiter {
+		_, err := m.waitForObservedOutcome(ctx, id)
+		return err
+	}
+	_, err = m.finishCancellation(ctx, id)
 	return err
 }
 
@@ -408,4 +1114,10 @@ func providerSessionRef(session domain.Session) ports.SessionRef {
 		SessionID:               session.ID,
 		NativeProviderSessionID: session.NativeProviderSessionID,
 	}
+}
+
+func closeProviderForCleanup(ctx context.Context, provider ports.AgentProvider, ref ports.SessionRef) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return provider.Close(cleanupCtx, ref)
 }

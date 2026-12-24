@@ -116,6 +116,8 @@ func TestSessionProviderDoctorCommands(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/diagnostics", "/api/v1/diagnostics/probe":
+			_, _ = io.WriteString(w, `{"server":{"state":"healthy"},"database":{"state":"accessible"},"workspace":{"state":"accessible"},"daemon":{"state":"running"},"ready":true}`)
 		case "/health":
 			_, _ = io.WriteString(w, `{"status":"ok"}`)
 		case "/api/v1/sessions":
@@ -123,7 +125,7 @@ func TestSessionProviderDoctorCommands(t *testing.T) {
 		case "/api/v1/providers":
 			_, _ = io.WriteString(w, `{"providers":[{"name":"codex","available":true},{"name":"hermes","available":false}]}`)
 		case "/api/v1/sessions/s1":
-			_, _ = io.WriteString(w, `{"session":{"id":"s1","task_id":"t1","provider":"codex","status":"completed","created_at":"`+now+`","updated_at":"`+now+`"}}`)
+			_, _ = io.WriteString(w, `{"session":{"id":"s1","task_id":"t1","provider":"codex","status":"failed","error":{"code":"provider_execution_failed","message":"provider execution failed: The model is not supported"},"created_at":"`+now+`","updated_at":"`+now+`"}}`)
 		case "/api/v1/sessions/s1/cancel":
 			_, _ = io.WriteString(w, `{"already_terminal":true,"session":{"id":"s1","status":"completed"}}`)
 		case "/api/v1/sessions/missing":
@@ -137,13 +139,26 @@ func TestSessionProviderDoctorCommands(t *testing.T) {
 	defer server.Close()
 	for _, args := range [][]string{{"session", "get", "s1"}, {"session", "cancel", "s1"}, {"session", "list"}, {"provider", "list"}, {"doctor"}} {
 		var out strings.Builder
-		r := Runner{Out: &out, Err: io.Discard, LookupEnv: func(string) (string, bool) { return server.URL, true }}
+		r := Runner{Out: &out, Err: io.Discard, LookupEnv: func(key string) (string, bool) {
+			if key == "ORCHESTRATOR_SERVER_URL" {
+				return server.URL, true
+			}
+			return "", false
+		}}
 		if err := r.Run(context.Background(), args); err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
+		if len(args) == 3 && args[0] == "session" && args[1] == "get" && !strings.Contains(out.String(), "Error        provider execution failed: The model is not supported") {
+			t.Errorf("session get output=%q", out.String())
+		}
 	}
 	var out strings.Builder
-	r := Runner{Out: &out, Err: io.Discard, LookupEnv: func(string) (string, bool) { return server.URL, true }}
+	r := Runner{Out: &out, Err: io.Discard, LookupEnv: func(key string) (string, bool) {
+		if key == "ORCHESTRATOR_SERVER_URL" {
+			return server.URL, true
+		}
+		return "", false
+	}}
 	if err := r.Run(context.Background(), []string{"session", "get", "missing"}); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("missing session error=%v", err)
 	}
@@ -201,7 +216,12 @@ func TestLogsStreamsMultipleEventsAndStopsOnDisconnect(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &signalWriter{changed: make(chan struct{}, 8)}
-	r := Runner{Out: out, Err: io.Discard, LookupEnv: func(string) (string, bool) { return server.URL, true }}
+	r := Runner{Out: out, Err: io.Discard, LookupEnv: func(key string) (string, bool) {
+		if key == "ORCHESTRATOR_SERVER_URL" {
+			return server.URL, true
+		}
+		return "", false
+	}}
 	done := make(chan error, 1)
 	go func() { done <- r.Run(ctx, []string{"session", "logs", "s1"}) }()
 	deadline := time.After(3 * time.Second)

@@ -15,6 +15,7 @@ type dashboardLoadedMsg struct {
 }
 
 type taskProvidersLoadedMsg struct {
+	workspace string
 	requestID uint64
 	providers []client.Provider
 	err       error

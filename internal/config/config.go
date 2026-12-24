@@ -17,6 +17,7 @@ const (
 	EnvDatabasePath              = "ORCHESTRATOR_SQLITE_PATH"
 	EnvEnabledProviders          = "ORCHESTRATOR_ENABLED_PROVIDERS"
 	EnvCodexExecutable           = "CODEX_EXECUTABLE"
+	EnvCodexModel                = "CODEX_MODEL"
 	EnvShutdownTimeout           = "ORCHESTRATOR_SHUTDOWN_TIMEOUT"
 	EnvMemoryEnabled             = "ORCHESTRATOR_MEMORY_ENABLED"
 	EnvMemoryContextBytes        = "ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES"
@@ -33,14 +34,27 @@ type Config struct {
 	SQLitePath            string
 	EnabledProviders      []domain.AgentProvider
 	CodexExecutable       string
+	CodexModel            string
 	GracefulShutdown      time.Duration
 	MemoryEnabled         bool
 	MemoryContextMaxBytes int
+	ACP                   *ACPProcess
+	ACPProviders          []ACPProcess
+	Workspace             string
+	ProviderProfiles      []ProviderProfile
 }
 
 // Load reads configuration from the process environment.
 func Load() (Config, error) {
-	return LoadFromLookup(os.LookupEnv)
+	lookup, profile, err := ProfileLookup(os.LookupEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	c, err := LoadFromLookup(lookup)
+	if profile != nil {
+		c.ProviderProfiles = profile.Providers
+	}
+	return c, err
 }
 
 // LoadFromLookup parses environment settings with an injectable lookup for
@@ -60,9 +74,11 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		HTTPAddress:           get(EnvHTTPAddress, DefaultHTTPAddress),
 		SQLitePath:            get(EnvDatabasePath, DefaultDatabasePath),
 		CodexExecutable:       get(EnvCodexExecutable, ""),
+		CodexModel:            get(EnvCodexModel, ""),
 		GracefulShutdown:      DefaultShutdownWindow,
 		MemoryEnabled:         true,
 		MemoryContextMaxBytes: DefaultMemoryContextMaxBytes,
+		Workspace:             get(EnvWorkspace, ""),
 	}
 	if config.HTTPAddress == "" {
 		return Config{}, fmt.Errorf("%s must not be empty", EnvHTTPAddress)
@@ -106,6 +122,16 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s must be a positive integer", EnvMemoryContextBytes)
 		}
 		config.MemoryContextMaxBytes = limit
+	}
+	if raw, present := lookup(EnvACPConfig); present {
+		parsed, err := parseACPDefinitions(raw, config.EnabledProviders)
+		if err != nil {
+			return Config{}, err
+		}
+		config.ACPProviders = parsed
+		if len(parsed) > 0 {
+			config.ACP = &config.ACPProviders[0]
+		}
 	}
 	return config, nil
 }

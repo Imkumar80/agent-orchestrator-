@@ -1799,6 +1799,14 @@ select Codex from the four providers; Codex performs the agent task using its
 own supported reasoning, MCP/tool, and execution capabilities. This is a
 demo configuration, not a permanent architectural dependency.
 
+Provider operations must honor their supplied contexts. The orchestrator uses
+bounded operation and shutdown contexts, but cancellation is cooperative: a
+context-ignoring adapter can exceed the deadline, and Go cannot forcibly stop
+arbitrary goroutines. Process-backed adapters may terminate only their owned
+process trees; Codex has owned-process cleanup, which still needs live
+verification. Do not promise a hard shutdown guarantee for an adapter that
+ignores context.
+
 Keep these responsibilities separate:
 
 - **User interaction / request intake:** accepts the user's request and
@@ -2413,3 +2421,7 @@ installed release.
 ## 16. Implemented provider-independent memory
 
 The current application includes a provider-independent memory subsystem. Memory records are validated in the domain, persisted through the existing SQLite repository, and ranked by the application memory manager using deterministic lexical search. Supported categories are working (expiry required), episodic, and semantic; supported scopes are global, task, and session. Retrieved task references are bounded, labeled as untrusted, and passed through the provider-neutral start request. Codex currently consumes this optional context; providers must not access the memory repository directly. Memory retrieval and API operations are described in `docs/memory.md`. This is implemented lexical memory, not embedding search, automatic extraction, or verification of agent claims.
+
+## 17. Provider expansion engineering
+
+The provider expansion specification is maintained in [`docs/provider-expansion/SKILL.md`](docs/provider-expansion/SKILL.md). It supplements this architecture guide with mandatory provider integration, lifecycle, security, verification, documentation, and development workflow requirements. Follow both documents when expanding providers; this file remains the primary architectural specification.

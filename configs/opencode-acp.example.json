@@ -1,0 +1,12 @@
+{
+  "name": "opencode",
+  "executable": "C:/tools/opencode/opencode.exe",
+  "args": ["acp"],
+  "directory": "",
+  "environment": {},
+  "startup_timeout": "60s",
+  "shutdown_timeout": "15s",
+  "drain_timeout": "5s",
+  "event_timeout": "1s",
+  "buffer": 256
+}

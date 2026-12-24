@@ -7,6 +7,7 @@ type AgentProvider string
 
 const (
 	ProviderCodex    AgentProvider = "codex"
+	ProviderClaude   AgentProvider = "claude"
 	ProviderOpenCode AgentProvider = "opencode"
 	ProviderHermes   AgentProvider = "hermes"
 	ProviderOpenClaw AgentProvider = "openclaw"
@@ -16,6 +17,7 @@ const (
 func SupportedProviders() []AgentProvider {
 	return []AgentProvider{
 		ProviderCodex,
+		ProviderClaude,
 		ProviderOpenCode,
 		ProviderHermes,
 		ProviderOpenClaw,
@@ -25,7 +27,7 @@ func SupportedProviders() []AgentProvider {
 // Validate reports whether p is one of the providers selectable by the system.
 func (p AgentProvider) Validate() error {
 	switch p {
-	case ProviderCodex, ProviderOpenCode, ProviderHermes, ProviderOpenClaw:
+	case ProviderCodex, ProviderClaude, ProviderOpenCode, ProviderHermes, ProviderOpenClaw:
 		return nil
 	default:
 		return fmt.Errorf("%w: %q", ErrUnsupportedProvider, p)
@@ -39,4 +41,7 @@ type AgentCapabilities struct {
 	InteractiveExecution bool `json:"interactive_execution"`
 	ToolEvents           bool `json:"tool_events"`
 	Interruption         bool `json:"interruption"`
+	MemoryContext        bool `json:"memory_context"`
+	// Continuation means a new session can continue an ended conversation.
+	Continuation bool `json:"continuation"`
 }

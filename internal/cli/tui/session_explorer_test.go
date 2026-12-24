@@ -18,7 +18,7 @@ func TestSessionsLoadSortStatusAndErrorRendering(t *testing.T) {
 	base := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
 	statuses := []domain.SessionStatus{
 		domain.SessionPending, domain.SessionStarting, domain.SessionRunning,
-		domain.SessionWaitingForInput, domain.SessionCompleted, domain.SessionFailed, domain.SessionInterrupted,
+		domain.SessionWaitingForInput, domain.SessionCancelling, domain.SessionCompleted, domain.SessionFailed, domain.SessionInterrupted,
 	}
 	items := make([]domain.Session, 0, len(statuses))
 	for i, status := range statuses {
@@ -30,11 +30,11 @@ func TestSessionsLoadSortStatusAndErrorRendering(t *testing.T) {
 	}
 	api := &taskFormAPI{listSessions: func(context.Context) ([]domain.Session, error) { return items, nil }}
 	m := loadSessionsForTest(t, api)
-	if len(m.sessionList.items) != len(statuses) || m.sessionList.items[0].ID != "ses-6" {
+	if len(m.sessionList.items) != len(statuses) || m.sessionList.items[0].ID != "ses-7" {
 		t.Fatalf("sessions were not sorted newest first: %#v", m.sessionList.items)
 	}
 	view := m.renderSessions(110)
-	for _, value := range []string{"pending", "starting", "running", "waiting_for_input", "completed", "failed", "interrupted / cancelled", "provider_execution_failed", "safe failure detail", "CREATED", "UPDATED"} {
+	for _, value := range []string{"pending", "starting", "running", "waiting_for_input", "cancelling", "completed", "failed", "interrupted / cancelled", "provider_execution_failed", "safe failure detail", "CREATED", "UPDATED"} {
 		if !strings.Contains(view, value) {
 			t.Errorf("sessions view missing %q:\n%s", value, view)
 		}
@@ -390,7 +390,7 @@ func TestCancellationEligibilityConfirmationSuccessAndAlreadyTerminal(t *testing
 		result := cmd().(sessionCancelResultMsg)
 		updated, refresh := m.Update(result)
 		m = updated.(Model)
-		if !strings.Contains(m.detail.cancelNote, "Cancellation confirmed") || m.detail.cancelling || refresh == nil {
+		if !strings.Contains(m.detail.cancelNote, "Cancellation accepted") || m.detail.cancelling || refresh == nil {
 			t.Fatalf("success was not shown after confirmation: note=%q cancelling=%v refresh=%v", m.detail.cancelNote, m.detail.cancelling, refresh != nil)
 		}
 		m = updateModel(t, m, refresh().(sessionDetailLoadedMsg))

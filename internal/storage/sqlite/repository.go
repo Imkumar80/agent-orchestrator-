@@ -4,6 +4,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -192,8 +193,8 @@ func (r *Repository) Create(ctx context.Context, session domain.Session) error {
 	result, err := r.db.ExecContext(ctx, `
 INSERT INTO sessions (
     id, task_id, provider, native_provider_session_id, status,
-    created_at, updated_at, error_code, error_message
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    created_at, updated_at, error_code, error_message, usage_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO NOTHING`, args...)
 	if err != nil {
 		return fmt.Errorf("create SQLite session %q: %w", session.ID, err)
@@ -215,7 +216,7 @@ func (r *Repository) Get(ctx context.Context, id domain.SessionID) (domain.Sessi
 	}
 	value, err := scanSession(r.db.QueryRowContext(ctx, `
 SELECT id, task_id, provider, native_provider_session_id, status,
-       created_at, updated_at, error_code, error_message
+       created_at, updated_at, error_code, error_message, usage_json
 FROM sessions WHERE id = ?`, string(id)))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -223,7 +224,50 @@ FROM sessions WHERE id = ?`, string(id)))
 		}
 		return domain.Session{}, fmt.Errorf("get SQLite session %q: %w", id, err)
 	}
+	trace, traceErr := r.GetMemoryTrace(ctx, id)
+	if traceErr == nil {
+		value.MemoryTrace = &trace
+	} else if !errors.Is(traceErr, sql.ErrNoRows) {
+		return domain.Session{}, traceErr
+	}
 	return value, nil
+}
+
+// SaveMemoryTrace stores an immutable JSON snapshot associated with a session.
+func (r *Repository) SaveMemoryTrace(ctx context.Context, sessionID domain.SessionID, trace domain.SessionMemoryTrace) error {
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	if _, err := r.db.ExecContext(ctx, `INSERT INTO session_memory_trace(session_id, trace_json, created_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET trace_json=excluded.trace_json, created_at=excluded.created_at`, string(sessionID), "{}", formatTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("save SQLite session memory trace %q: %w", sessionID, err)
+	}
+	raw, err := json.Marshal(trace)
+	if err != nil {
+		return fmt.Errorf("serialize session memory trace: %w", err)
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE session_memory_trace SET trace_json=? WHERE session_id=?`, string(raw), string(sessionID)); err != nil {
+		return fmt.Errorf("update SQLite session memory trace %q: %w", sessionID, err)
+	}
+	return nil
+}
+
+// GetMemoryTrace returns the stored snapshot without consulting memory records.
+func (r *Repository) GetMemoryTrace(ctx context.Context, sessionID domain.SessionID) (domain.SessionMemoryTrace, error) {
+	if err := r.check(ctx); err != nil {
+		return domain.SessionMemoryTrace{}, err
+	}
+	var raw string
+	if err := r.db.QueryRowContext(ctx, `SELECT trace_json FROM session_memory_trace WHERE session_id=?`, string(sessionID)).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.SessionMemoryTrace{}, sql.ErrNoRows
+		}
+		return domain.SessionMemoryTrace{}, fmt.Errorf("get SQLite session memory trace %q: %w", sessionID, err)
+	}
+	var trace domain.SessionMemoryTrace
+	if err := json.Unmarshal([]byte(raw), &trace); err != nil {
+		return domain.SessionMemoryTrace{}, fmt.Errorf("decode SQLite session memory trace %q: %w", sessionID, err)
+	}
+	return trace, nil
 }
 
 // List returns every validated persisted session ordered by creation time and ID.
@@ -231,7 +275,7 @@ func (r *Repository) List(ctx context.Context) ([]domain.Session, error) {
 	if err := r.check(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id, task_id, provider, native_provider_session_id, status, created_at, updated_at, error_code, error_message FROM sessions ORDER BY created_at, id`)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, task_id, provider, native_provider_session_id, status, created_at, updated_at, error_code, error_message, usage_json FROM sessions ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list SQLite sessions: %w", err)
 	}
@@ -239,8 +283,8 @@ func (r *Repository) List(ctx context.Context) ([]domain.Session, error) {
 	result := make([]domain.Session, 0)
 	for rows.Next() {
 		var id, taskID, provider, nativeID, status, createdAt, updatedAt string
-		var errorCode, errorMessage sql.NullString
-		if err := rows.Scan(&id, &taskID, &provider, &nativeID, &status, &createdAt, &updatedAt, &errorCode, &errorMessage); err != nil {
+		var errorCode, errorMessage, usageJSON sql.NullString
+		if err := rows.Scan(&id, &taskID, &provider, &nativeID, &status, &createdAt, &updatedAt, &errorCode, &errorMessage, &usageJSON); err != nil {
 			return result, fmt.Errorf("scan SQLite session during list: %w", err)
 		}
 		created, err := parseTime(createdAt)
@@ -257,6 +301,9 @@ func (r *Repository) List(ctx context.Context) ([]domain.Session, error) {
 		session := domain.Session{ID: domain.SessionID(id), TaskID: domain.TaskID(taskID), Provider: domain.AgentProvider(provider), NativeProviderSessionID: nativeID, Status: domain.SessionStatus(status), CreatedAt: created, UpdatedAt: updated}
 		if errorCode.Valid {
 			session.Error = &domain.ErrorInfo{Code: errorCode.String, Message: errorMessage.String}
+		}
+		if session.Usage, err = parseUsage(usageJSON); err != nil {
+			return result, fmt.Errorf("session %q: %w", id, err)
 		}
 		if err := session.Validate(); err != nil {
 			return result, fmt.Errorf("validate listed session %q: %w", id, err)
@@ -328,9 +375,9 @@ func (r *Repository) Update(ctx context.Context, session domain.Session) error {
 	result, err := r.db.ExecContext(ctx, `
 UPDATE sessions SET
     task_id = ?, provider = ?, native_provider_session_id = ?, status = ?,
-    created_at = ?, updated_at = ?, error_code = ?, error_message = ?
+    created_at = ?, updated_at = ?, error_code = ?, error_message = ?, usage_json = ?
 WHERE id = ? AND updated_at <= ?`,
-		args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
+		args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9],
 		string(session.ID), formatTime(session.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("update SQLite session %q: %w", session.ID, err)
@@ -371,12 +418,28 @@ func sessionArgs(session domain.Session) []any {
 		errorCode = session.Error.Code
 		errorMessage = session.Error.Message
 	}
+	var usageJSON any
+	if session.Usage != nil {
+		raw, _ := json.Marshal(session.Usage) // a struct of integers cannot fail
+		usageJSON = string(raw)
+	}
 	return []any{
 		string(session.ID), string(session.TaskID), string(session.Provider),
 		session.NativeProviderSessionID, string(session.Status),
 		formatTime(session.CreatedAt), formatTime(session.UpdatedAt),
-		errorCode, errorMessage,
+		errorCode, errorMessage, usageJSON,
 	}
+}
+
+func parseUsage(raw sql.NullString) (*domain.TokenUsage, error) {
+	if !raw.Valid {
+		return nil, nil
+	}
+	var usage domain.TokenUsage
+	if err := json.Unmarshal([]byte(raw.String), &usage); err != nil {
+		return nil, fmt.Errorf("decode stored token usage: %w", err)
+	}
+	return &usage, nil
 }
 
 func formatTime(value time.Time) string {
@@ -387,9 +450,9 @@ func scanSession(row *sql.Row) (domain.Session, error) {
 	var (
 		id, taskID, provider, nativeID, status string
 		createdAt, updatedAt                   string
-		errorCode, errorMessage                sql.NullString
+		errorCode, errorMessage, usageJSON     sql.NullString
 	)
-	if err := row.Scan(&id, &taskID, &provider, &nativeID, &status, &createdAt, &updatedAt, &errorCode, &errorMessage); err != nil {
+	if err := row.Scan(&id, &taskID, &provider, &nativeID, &status, &createdAt, &updatedAt, &errorCode, &errorMessage, &usageJSON); err != nil {
 		return domain.Session{}, err
 	}
 	created, err := parseTime(createdAt)
@@ -414,6 +477,9 @@ func scanSession(row *sql.Row) (domain.Session, error) {
 	}
 	if errorCode.Valid {
 		session.Error = &domain.ErrorInfo{Code: errorCode.String, Message: errorMessage.String}
+	}
+	if session.Usage, err = parseUsage(usageJSON); err != nil {
+		return domain.Session{}, err
 	}
 	if err := session.Validate(); err != nil {
 		return domain.Session{}, fmt.Errorf("validate stored session: %w", err)

@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
@@ -26,6 +27,11 @@ type Handler struct {
 	providerCatalog ProviderCatalog
 	memories        MemoryManager
 	logger          *slog.Logger
+	streamShutdown  chan struct{}
+	streamStopOnce  sync.Once
+	operations      Dependencies
+	modelTests      sync.Map
+	modelTestMu     sync.Mutex
 }
 
 func newHandler(maxBodyBytes int64, dependencies Dependencies, logger *slog.Logger) *Handler {
@@ -38,12 +44,23 @@ func newHandler(maxBodyBytes int64, dependencies Dependencies, logger *slog.Logg
 		providerCatalog: dependencies.Providers,
 		memories:        dependencies.Memories,
 		logger:          logger,
+		streamShutdown:  make(chan struct{}),
+		operations:      dependencies,
 	}
+}
+
+func (h *Handler) stopEventStreams() {
+	h.streamStopOnce.Do(func() { close(h.streamShutdown) })
 }
 
 func (h *Handler) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
+	mux.HandleFunc("GET /api/v1/diagnostics", h.diagnostics)
+	mux.HandleFunc("POST /api/v1/diagnostics/probe", h.diagnosticsProbe)
+	mux.HandleFunc("POST /api/v1/diagnostics/model-test", h.modelTest)
+	mux.HandleFunc("POST /api/v1/diagnostics/model-test/{session_id}/confirm", h.modelTestResult)
+	mux.HandleFunc("GET /api/v1/workspace", h.workspaceResult)
 	mux.HandleFunc("POST /api/v1/tasks", h.createTask)
 	mux.HandleFunc("GET /api/v1/sessions/{session_id}", h.getSession)
 	mux.HandleFunc("GET /api/v1/sessions", h.listSessions)
@@ -77,6 +94,9 @@ type taskInput struct {
 	Description      string               `json:"description"`
 	Provider         domain.AgentProvider `json:"provider"`
 	WorkingDirectory string               `json:"working_directory"`
+	Context          string               `json:"context"`
+	Model            string               `json:"model"`
+	ContinueSession  domain.SessionID     `json:"continue_session_id"`
 }
 
 type taskResponse struct {
@@ -100,7 +120,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 	task := domain.Task{
 		ID: request.Task.ID, Description: request.Task.Description,
 		Provider: request.Task.Provider, WorkingDirectory: request.Task.WorkingDirectory,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: time.Now().UTC(), Context: request.Task.Context, Model: request.Task.Model, ContinueSessionID: request.Task.ContinueSession,
 	}
 	// Provider processes outlive the HTTP request. The application execution
 	// context owns accepted work; request cancellation is checked before dispatch.
@@ -171,15 +191,32 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	}{Sessions: items})
 }
 
-func (h *Handler) listProviders(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) listProviders(w http.ResponseWriter, r *http.Request) {
 	type providerItem struct {
-		Name      domain.AgentProvider `json:"name"`
-		Available bool                 `json:"available"`
+		Name         domain.AgentProvider      `json:"name"`
+		Available    bool                      `json:"available"`
+		Readiness    any                       `json:"readiness,omitempty"`
+		Capabilities *domain.AgentCapabilities `json:"capabilities,omitempty"`
 	}
 	items := make([]providerItem, 0, len(domain.SupportedProviders()))
+	states := map[domain.AgentProvider]any{}
+	if h.operations.Diagnostics != nil {
+		for _, v := range h.operations.Diagnostics.Report(r.Context(), false).Providers {
+			states[v.Name] = v
+		}
+	}
 	for _, name := range domain.SupportedProviders() {
 		available := h.providerCatalog != nil && h.providerCatalog.Has(name)
-		items = append(items, providerItem{Name: name, Available: available})
+		var capabilities *domain.AgentCapabilities
+		if catalog, ok := h.providerCatalog.(interface {
+			Get(domain.AgentProvider) (ports.AgentProvider, error)
+		}); ok && available {
+			if provider, err := catalog.Get(name); err == nil {
+				c := provider.Capabilities()
+				capabilities = &c
+			}
+		}
+		items = append(items, providerItem{Name: name, Available: available, Readiness: states[name], Capabilities: capabilities})
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Providers []providerItem `json:"providers"`
@@ -196,9 +233,11 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type cancelResponse struct {
-	Accepted        bool           `json:"accepted"`
-	AlreadyTerminal bool           `json:"already_terminal"`
-	Session         domain.Session `json:"session"`
+	Accepted                     bool           `json:"accepted"`
+	ProviderAcknowledged         *bool          `json:"provider_acknowledged"`
+	ProviderAcknowledgmentStatus string         `json:"provider_acknowledgment_status,omitempty"`
+	AlreadyTerminal              bool           `json:"already_terminal"`
+	Session                      domain.Session `json:"session"`
 }
 
 func (h *Handler) cancelSession(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +251,25 @@ func (h *Handler) cancelSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, cancelResponse{AlreadyTerminal: true, Session: current})
 		return
 	}
-	updated, err := h.sessions.Interrupt(r.Context(), id)
+	details, supportsDetails := h.sessions.(interface {
+		InterruptWithDetails(context.Context, domain.SessionID) (domain.Session, *bool, string, error)
+	})
+	if current.Status == domain.SessionCancelling && !supportsDetails {
+		writeJSON(w, http.StatusAccepted, cancelResponse{Accepted: true, ProviderAcknowledgmentStatus: "unknown", Session: current})
+		return
+	}
+	var updated domain.Session
+	var acknowledged *bool
+	ackStatus := "unknown"
+	if supportsDetails {
+		updated, acknowledged, ackStatus, err = details.InterruptWithDetails(r.Context(), id)
+	} else if detailed, ok := h.sessions.(interface {
+		InterruptWithAcknowledgement(context.Context, domain.SessionID) (domain.Session, *bool, error)
+	}); ok {
+		updated, acknowledged, err = detailed.InterruptWithAcknowledgement(r.Context(), id)
+	} else {
+		updated, err = h.sessions.Interrupt(r.Context(), id)
+	}
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
 			latest, getErr := h.sessions.Get(r.Context(), id)
@@ -224,7 +281,7 @@ func (h *Handler) cancelSession(w http.ResponseWriter, r *http.Request) {
 		writeMappedError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, cancelResponse{Accepted: true, Session: updated})
+	writeJSON(w, http.StatusAccepted, cancelResponse{Accepted: true, ProviderAcknowledged: acknowledged, ProviderAcknowledgmentStatus: ackStatus, Session: updated})
 }
 
 func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
@@ -271,6 +328,8 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-h.streamShutdown:
+			return
 		case <-r.Context().Done():
 			return
 		case event, open := <-eventCh:

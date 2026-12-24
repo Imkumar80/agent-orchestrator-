@@ -1,0 +1,107 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+)
+
+const EnvACPConfig = "ORCHESTRATOR_ACP_CONFIG"
+
+func parseACPDefinitions(raw string, enabled []domain.AgentProvider) ([]ACPProcess, error) {
+	var objects []json.RawMessage
+	if strings.HasPrefix(strings.TrimSpace(raw), "[") {
+		if err := json.Unmarshal([]byte(raw), &objects); err != nil {
+			return nil, errors.New("invalid ACP configuration array")
+		}
+	} else {
+		objects = []json.RawMessage{json.RawMessage(raw)}
+	}
+	result := []ACPProcess{}
+	seen := map[domain.AgentProvider]bool{}
+	for _, object := range objects {
+		c, err := parseACP(string(object), enabled)
+		if err != nil {
+			return nil, err
+		}
+		if seen[c.Name] {
+			return nil, errors.New("duplicate ACP definition")
+		}
+		seen[c.Name] = true
+		result = append(result, *c)
+	}
+	return result, nil
+}
+
+// ACPProcess is opt-in deployment data, not a concrete provider dependency.
+// Existing domain/SQLite identifiers are retained; no new provider ID is added.
+type ACPProcess struct {
+	Name            domain.AgentProvider `json:"name"`
+	Executable      string               `json:"executable"`
+	Args            []string             `json:"args"`
+	Directory       string               `json:"directory,omitempty"`
+	Environment     map[string]string    `json:"environment,omitempty"`
+	StartupTimeout  string               `json:"startup_timeout,omitempty"`
+	ShutdownTimeout string               `json:"shutdown_timeout,omitempty"`
+	DrainTimeout    string               `json:"drain_timeout,omitempty"`
+	EventTimeout    string               `json:"event_timeout,omitempty"`
+	Buffer          int                  `json:"buffer,omitempty"`
+	AuthMethodID    string               `json:"auth_method_id,omitempty"`
+	LoadSessionID   string               `json:"load_session_id,omitempty"`
+	Model           string               `json:"model,omitempty"`
+}
+
+// ACPDefinition returns the explicit ACP process for a provider, or nil. Codex
+// uses its built-in adapter when it has no definition.
+func (c Config) ACPDefinition(name domain.AgentProvider) *ACPProcess {
+	for i := range c.ACPProviders {
+		if c.ACPProviders[i].Name == name {
+			return &c.ACPProviders[i]
+		}
+	}
+	if c.ACP != nil && c.ACP.Name == name {
+		return c.ACP
+	}
+	return nil
+}
+
+func parseACP(raw string, enabled []domain.AgentProvider) (*ACPProcess, error) {
+	var c ACPProcess
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&c); err != nil {
+		return nil, errors.New("invalid ORCHESTRATOR_ACP_CONFIG JSON")
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("ACP configuration must contain one JSON object")
+	}
+	if err := c.Name.Validate(); err != nil {
+		return nil, err
+	}
+	found := false
+	for _, name := range enabled {
+		found = found || name == c.Name
+	}
+	if !found {
+		return nil, errors.New("ACP provider name must be explicitly enabled")
+	}
+	if strings.TrimSpace(c.Executable) == "" {
+		return nil, errors.New("ACP executable is required")
+	}
+	for _, value := range []string{c.StartupTimeout, c.ShutdownTimeout, c.DrainTimeout, c.EventTimeout} {
+		if value != "" {
+			duration, err := time.ParseDuration(value)
+			if err != nil || duration <= 0 {
+				return nil, errors.New("ACP timeouts must be positive durations")
+			}
+		}
+	}
+	if c.Buffer < 0 || c.Buffer > 4096 {
+		return nil, errors.New("invalid ACP buffer capacity")
+	}
+	return &c, nil
+}

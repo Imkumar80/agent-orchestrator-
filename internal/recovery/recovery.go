@@ -150,11 +150,17 @@ func (s *Service) reconcile(ctx context.Context, item domain.Session, report *Re
 		}
 		return s.interrupt(ctx, item, report, errorUnavailable, "provider session identity is missing", errors.New("native provider session ID is empty"))
 	}
+	if item.Status == domain.SessionCancelling {
+		return s.interrupt(ctx, item, report, errorUnavailable, "cancellation was pending when the application restarted", errors.New("provider execution outcome is not available after restart"))
+	}
 	return s.interrupt(ctx, item, report, errorUnavailable, "session was not confirmed active after restart", errors.New("pending or starting executions are not automatically restarted"))
 }
 
 func (s *Service) interrupt(ctx context.Context, item domain.Session, report *Report, code, message string, cause error) error {
 	info := &domain.ErrorInfo{Code: code, Message: message}
+	if item.Status == domain.SessionCancelling && item.Error != nil {
+		info = &domain.ErrorInfo{Code: item.Error.Code, Message: item.Error.Message + "; execution state could not be confirmed after restart"}
+	}
 	if _, err := s.lifecycle.Transition(ctx, item.ID, domain.SessionInterrupted, info); err != nil {
 		return errors.Join(fmt.Errorf("mark stale session interrupted: %w", err), cause)
 	}

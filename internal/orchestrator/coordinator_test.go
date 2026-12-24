@@ -408,6 +408,12 @@ func newCoordinatorRepository() *coordinatorRepository {
 	return &coordinatorRepository{sessions: make(map[domain.SessionID]domain.Session)}
 }
 
+func (r *coordinatorRepository) SaveMemoryTrace(context.Context, domain.SessionID, domain.SessionMemoryTrace) error {
+	return nil
+}
+func (r *coordinatorRepository) GetMemoryTrace(context.Context, domain.SessionID) (domain.SessionMemoryTrace, error) {
+	return domain.SessionMemoryTrace{}, errors.New("memory trace not found")
+}
 func (r *coordinatorRepository) Create(_ context.Context, value domain.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -491,5 +497,27 @@ func TestCoordinatorRunsThroughSessionManagerAndRuntimeRegistry(t *testing.T) {
 	}
 	if agent.starts != 1 || agent.got.Task.Provider != domain.ProviderOpenCode {
 		t.Fatalf("provider starts=%d request=%#v", agent.starts, agent.got)
+	}
+}
+
+func TestCoordinatorKeepsCodeContextOutOfMemoryLookup(t *testing.T) {
+	task := coordinatorTask()
+	task.Context = "Relevant code: x"
+	starter := &contextualStarter{}
+	builder := memoryContextBuilderFunc(func(_ context.Context, got domain.Task) (string, error) {
+		if got.Description != coordinatorTask().Description {
+			t.Errorf("memory lookup saw %q", got.Description)
+		}
+		return "remembered", nil
+	})
+	coordinator, err := NewCoordinatorWithMemory(nil, starter, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.Execute(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	if want := coordinatorTask().Description + "\n\nRelevant code: x"; starter.task.Description != want || starter.context != "remembered" {
+		t.Errorf("agent task = %q, memory = %q", starter.task.Description, starter.context)
 	}
 }

@@ -18,6 +18,10 @@ or `SKILL.md`, which remains the primary architectural specification.
 | [0006](0006-keep-the-cli-on-the-http-api.md) | Keep the CLI on the HTTP API | Accepted |
 | [0007](0007-use-provider-independent-sqlite-memory.md) | Use provider-independent SQLite memory | Accepted |
 | [0008](0008-separate-execution-outcomes-from-process-cleanup.md) | Separate execution outcomes from process cleanup | Accepted |
+| [0009](0009-share-provider-neutral-process-supervision.md) | Share provider-neutral process supervision | Accepted |
+| [0010](0010-adapt-acp-foreground-turns-with-contained-subprocesses.md) | Adapt ACP foreground turns with contained subprocesses | Accepted |
+| [0011](0011-register-claude-through-generic-acp.md) | Register Claude through generic ACP | Accepted |
+| [0012](0012-add-confirmed-local-onboarding-and-evidence-based-readiness.md) | Confirm local onboarding and separate readiness evidence | Accepted |
 
 ## When to write an ADR
 

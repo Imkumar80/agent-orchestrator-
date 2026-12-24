@@ -17,6 +17,7 @@ import (
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
+	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
 )
 
 const DefaultBaseURL = "http://127.0.0.1:8080"
@@ -117,16 +118,20 @@ type SessionResponse struct {
 	Session domain.Session `json:"session"`
 }
 type CancelResponse struct {
-	Accepted        bool           `json:"accepted"`
-	AlreadyTerminal bool           `json:"already_terminal"`
-	Session         domain.Session `json:"session"`
+	Accepted                     bool           `json:"accepted"`
+	ProviderAcknowledged         *bool          `json:"provider_acknowledged"`
+	ProviderAcknowledgmentStatus string         `json:"provider_acknowledgment_status,omitempty"`
+	AlreadyTerminal              bool           `json:"already_terminal"`
+	Session                      domain.Session `json:"session"`
 }
 type SessionsResponse struct {
 	Sessions []domain.Session `json:"sessions"`
 }
 type Provider struct {
-	Name      domain.AgentProvider `json:"name"`
-	Available bool                 `json:"available"`
+	Capabilities *domain.AgentCapabilities `json:"capabilities,omitempty"`
+	Name         domain.AgentProvider      `json:"name"`
+	Available    bool                      `json:"available"`
+	Readiness    *readiness.Provider       `json:"readiness,omitempty"`
 }
 type ProvidersResponse struct {
 	Providers []Provider `json:"providers"`
@@ -168,7 +173,7 @@ type MemoryResultsResponse struct {
 
 func (c *Client) CreateTask(ctx context.Context, task domain.Task) (TaskResponse, error) {
 	var out TaskResponse
-	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory}}
+	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory, "context": task.Context, "model": task.Model, "continue_session_id": task.ContinueSessionID}}
 	err := c.request(ctx, http.MethodPost, "/api/v1/tasks", body, &out)
 	return out, err
 }

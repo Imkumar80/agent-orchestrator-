@@ -9,6 +9,9 @@ const (
 	ScreenProviders
 	ScreenSettings
 	ScreenSessionDetail
+	ScreenDoctor
+	ScreenWorkspace
+	ScreenHelp
 )
 
 var navigation = []struct {
@@ -20,6 +23,9 @@ var navigation = []struct {
 	{ScreenSessions, "Sessions"},
 	{ScreenProviders, "Providers"},
 	{ScreenSettings, "Settings"},
+	{ScreenDoctor, "Doctor"},
+	{ScreenWorkspace, "Workspace Results"},
+	{ScreenHelp, "Help"},
 }
 
 func (s Screen) String() string {
