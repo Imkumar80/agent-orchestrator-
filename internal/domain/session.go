@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -45,16 +47,16 @@ func (s SessionStatus) Terminal() bool {
 // This is the central representation of an execution session
 // Session is the durable, provider-independent identity for one task run.
 type Session struct {
-	ID                      SessionID     `json:"id"` //orchestrator id of session
-	TaskID                  TaskID        `json:"task_id"`
-	Provider                AgentProvider `json:"provider"`
-	NativeProviderSessionID string        `json:"native_provider_session_id,omitempty"` //id aassigned by the actuall agent provider
-	Status                  SessionStatus `json:"status"`
-	CreatedAt               time.Time     `json:"created_at"`
-	UpdatedAt               time.Time     `json:"updated_at"`
-	Error                   *ErrorInfo    `json:"error,omitempty"`
+	ID                      SessionID           `json:"id"` //orchestrator id of session
+	TaskID                  TaskID              `json:"task_id"`
+	Provider                AgentProvider       `json:"provider"`
+	NativeProviderSessionID string              `json:"native_provider_session_id,omitempty"` //id aassigned by the actuall agent provider
+	Status                  SessionStatus       `json:"status"`
+	CreatedAt               time.Time           `json:"created_at"`
+	UpdatedAt               time.Time           `json:"updated_at"`
+	Error                   *ErrorInfo          `json:"error,omitempty"`
 	MemoryTrace             *SessionMemoryTrace `json:"memory_trace,omitempty"`
-	Usage                   *TokenUsage `json:"usage,omitempty"`
+	Usage                   *TokenUsage         `json:"usage,omitempty"`
 }
 
 // TokenUsage is the provider-reported token total for one session. A nil
@@ -100,20 +102,40 @@ func (u TokenUsage) Sub(prior TokenUsage) TokenUsage {
 // SessionMemoryTrace is an immutable record of context selected for one run.
 // SuppliedToAdapter means included in the provider execution request, not read by the agent.
 type SessionMemoryTrace struct {
-	Status string `json:"status"`
-	MaxBytes int `json:"max_bytes"`
-	Truncated bool `json:"truncated"`
-	SuppliedToAdapter bool `json:"supplied_to_adapter"`
-	Items []SessionMemoryItem `json:"items"`
+	Status            string              `json:"status"`
+	MaxBytes          int                 `json:"max_bytes"`
+	Truncated         bool                `json:"truncated"`
+	SuppliedToAdapter bool                `json:"supplied_to_adapter"`
+	Items             []SessionMemoryItem `json:"items"`
 }
 
 type SessionMemoryItem struct {
-	ID MemoryID `json:"id"`
-	Content string `json:"content"`
-	Metadata []byte `json:"metadata,omitempty"`
-	Reasons []string `json:"reasons,omitempty"`
-	Score int `json:"score"`
-	Order int `json:"order"`
+	ID       MemoryID        `json:"id"`
+	Content  string          `json:"content"`
+	Metadata json.RawMessage `json:"metadata,omitempty"`
+	Reasons  []string        `json:"reasons,omitempty"`
+	Score    int             `json:"score"`
+	Order    int             `json:"order"`
+}
+
+// UnmarshalJSON accepts legacy traces, where []byte metadata was persisted as
+// a base64 JSON string, while keeping metadata as its original JSON value.
+func (i *SessionMemoryItem) UnmarshalJSON(data []byte) error {
+	type sessionMemoryItem SessionMemoryItem
+	var item sessionMemoryItem
+	if err := json.Unmarshal(data, &item); err != nil {
+		return err
+	}
+	if len(item.Metadata) > 0 && item.Metadata[0] == '"' {
+		var encoded string
+		if err := json.Unmarshal(item.Metadata, &encoded); err == nil {
+			if decoded, err := base64.StdEncoding.DecodeString(encoded); err == nil && json.Valid(decoded) {
+				item.Metadata = decoded
+			}
+		}
+	}
+	*i = SessionMemoryItem(item)
+	return nil
 }
 
 // Validate checks the session's durable invariants.

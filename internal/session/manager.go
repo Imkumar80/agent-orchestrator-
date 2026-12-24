@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -218,7 +219,7 @@ func memoryTrace(result memory.TaskContext) *domain.SessionMemoryTrace {
 	}
 	for i, item := range result.Results {
 		trace.Items = append(trace.Items, domain.SessionMemoryItem{
-			ID: item.Memory.ID, Content: item.Memory.Content, Metadata: item.Memory.Metadata,
+			ID: item.Memory.ID, Content: item.Memory.Content, Metadata: json.RawMessage(item.Memory.Metadata),
 			Reasons: item.Reasons, Score: item.Score, Order: i + 1,
 		})
 	}

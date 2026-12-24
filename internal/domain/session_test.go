@@ -1,10 +1,40 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 )
+
+func TestSessionMemoryItemMetadataJSONCompatibility(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "json value", input: `{"metadata":{"key":"value"}}`, want: `{"metadata":{"key":"value"}}`},
+		{name: "legacy base64 value", input: `{"metadata":"e30="}`, want: `{"metadata":{}}`},
+		{name: "empty omitted", input: `{}`, want: `{}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var item SessionMemoryItem
+			if err := json.Unmarshal([]byte(tt.input), &item); err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(struct {
+				Metadata json.RawMessage `json:"metadata,omitempty"`
+			}{Metadata: item.Metadata})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestSessionValidate(t *testing.T) {
 	now := time.Now()
