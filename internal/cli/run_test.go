@@ -52,6 +52,10 @@ func TestRunTestsAgentChangesInSeparateWorktree(t *testing.T) {
 			repo := runTestRepository(t)
 			var worktree string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					fmt.Fprint(w, `{"status":"ok"}`)
+					return
+				}
 				if r.URL.Path == "/api/v1/providers" {
 					fmt.Fprint(w, `{"providers":[]}`)
 					return
@@ -108,6 +112,10 @@ func TestRunCancellationCancelsSession(t *testing.T) {
 	defer cancel()
 	cancelled := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
 		if r.URL.Path == "/api/v1/providers" {
 			fmt.Fprint(w, `{"providers":[]}`)
 			return
@@ -154,6 +162,10 @@ func TestRunRetries(t *testing.T) {
 			repo := runTestRepository(t)
 			var tasks []map[string]string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					fmt.Fprint(w, `{"status":"ok"}`)
+					return
+				}
 				if r.URL.Path == "/api/v1/providers" {
 					fmt.Fprintf(w, `{"providers":[{"name":"codex","available":true,"capabilities":{"continuation":%t}}]}`, test.continuation)
 					return
@@ -234,6 +246,23 @@ func TestRunRequiresTestCommand(t *testing.T) {
 	err := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), []string{"run", "--description", "x"})
 	if err == nil || !strings.Contains(err.Error(), "TEST_COMMAND") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRunUnreachableServerCreatesNoWorktree(t *testing.T) {
+	repo := runTestRepository(t)
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	err := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), []string{"--server", server.URL, "run", "--description", "x", "--repo", repo, "--", "true"})
+	if err == nil || !strings.Contains(err.Error(), server.URL) || !strings.Contains(err.Error(), "agent-orchestrator serve") {
+		t.Fatalf("error = %v", err)
+	}
+	cache, cacheErr := os.UserCacheDir()
+	if cacheErr != nil {
+		t.Fatal(cacheErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(cache, "agent-orchestrator", "worktrees")); !os.IsNotExist(statErr) {
+		t.Fatalf("worktree directory exists after failed preflight: %v", statErr)
 	}
 }
 

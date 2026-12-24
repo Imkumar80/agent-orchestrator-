@@ -62,6 +62,11 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if err := name.Validate(); err != nil {
 		return err
 	}
+	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := c.Health(healthCtx); err != nil {
+		return fmt.Errorf("server at %s is unreachable; start it with 'agent-orchestrator serve'", c.BaseURL())
+	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return err
