@@ -32,7 +32,7 @@ func configuredProvider(cfg config.Config, name domain.AgentProvider, publisher 
 			durations[i] = parsed
 		}
 	}
-	return acpprovider.NewProvider(acpprovider.Config{Name: name, Executable: c.Executable, Args: c.Args, Directory: c.Directory, Environment: c.Environment, StartupTimeout: durations[0], ShutdownTimeout: durations[1], DrainTimeout: durations[2], EventTimeout: durations[3], Buffer: c.Buffer, MaxMessageBytes: cfg.MaxMessageBytes, PassEnvironment: cfg.AgentEnvironment, AuthMethodID: c.AuthMethodID, LoadSessionID: protocol.SessionID(c.LoadSessionID), Model: c.Model, Publisher: publisher})
+	return acpprovider.NewProvider(acpprovider.Config{Name: name, Executable: c.Executable, Args: c.Args, Directory: c.Directory, Environment: c.Environment, StartupTimeout: durations[0], ShutdownTimeout: durations[1], DrainTimeout: durations[2], EventTimeout: durations[3], Buffer: c.Buffer, MaxMessageBytes: cfg.MaxMessageBytes, PassEnvironment: cfg.AgentEnvironment, AuthMethodID: c.AuthMethodID, LoadSessionID: protocol.SessionID(c.LoadSessionID), Model: c.Model, Mode: c.Mode, PermissionPolicy: acpprovider.PermissionPolicy(c.PermissionPolicy), Publisher: publisher})
 }
 
 // agentGoCache is shared by all agent runs and separate from the user's cache.

@@ -53,6 +53,10 @@ type ACPProcess struct {
 	AuthMethodID    string               `json:"auth_method_id,omitempty"`
 	LoadSessionID   string               `json:"load_session_id,omitempty"`
 	Model           string               `json:"model,omitempty"`
+	Mode            string               `json:"mode,omitempty"`
+	// PermissionPolicy answers the agent's permission requests: "deny" (default)
+	// or "allow_edits".
+	PermissionPolicy string `json:"permission_policy,omitempty"`
 }
 
 // ACPDefinition returns the explicit ACP process for a provider, or nil. Codex
@@ -99,6 +103,9 @@ func parseACP(raw string, enabled []domain.AgentProvider) (*ACPProcess, error) {
 				return nil, errors.New("ACP timeouts must be positive durations")
 			}
 		}
+	}
+	if c.PermissionPolicy != "" && c.PermissionPolicy != "deny" && c.PermissionPolicy != "allow_edits" {
+		return nil, errors.New(`ACP permission_policy must be "deny" or "allow_edits"`)
 	}
 	if c.Buffer < 0 || c.Buffer > 4096 {
 		return nil, errors.New("invalid ACP buffer capacity")

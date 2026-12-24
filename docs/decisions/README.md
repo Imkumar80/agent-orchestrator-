@@ -22,6 +22,9 @@ or `SKILL.md`, which remains the primary architectural specification.
 | [0010](0010-adapt-acp-foreground-turns-with-contained-subprocesses.md) | Adapt ACP foreground turns with contained subprocesses | Accepted |
 | [0011](0011-register-claude-through-generic-acp.md) | Register Claude through generic ACP | Accepted |
 | [0012](0012-add-confirmed-local-onboarding-and-evidence-based-readiness.md) | Confirm local onboarding and separate readiness evidence | Accepted |
+| [0013](0013-allow-codex-over-acp-and-keep-the-built-in-default.md) | Allow Codex over ACP and keep the built-in default | Accepted |
+| [0014](0014-harden-ownership-delivery-and-api-access.md) | Harden ownership, delivery and API access | Accepted |
+| [0015](0015-answer-acp-permissions-by-policy.md) | Answer ACP permission requests by policy | Accepted |
 
 ## When to write an ADR
 

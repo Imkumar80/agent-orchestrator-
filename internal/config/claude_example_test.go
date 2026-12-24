@@ -43,3 +43,25 @@ func TestClaudeExampleUsesGenericACPV1Explicitly(t *testing.T) {
 		t.Fatal("Claude was enabled implicitly")
 	}
 }
+
+func TestCodexACPExampleAndPermissionPolicy(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "configs", "codex-acp.example.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(definition string) (Config, error) {
+		return LoadFromLookup(func(key string) (string, bool) { return definition, key == EnvACPConfig })
+	}
+	cfg, err := load(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACP.Name != domain.ProviderCodex || cfg.ACP.Mode != "workspace-write" || cfg.ACP.PermissionPolicy != "deny" {
+		t.Fatalf("unexpected example: %+v", cfg.ACP)
+	}
+	for policy, valid := range map[string]bool{"allow_edits": true, "allow_all": false, "callback": false} {
+		if _, err := load(`{"name":"codex","executable":"agent","permission_policy":"` + policy + `"}`); (err == nil) != valid {
+			t.Errorf("policy %q: %v", policy, err)
+		}
+	}
+}

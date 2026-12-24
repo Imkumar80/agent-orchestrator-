@@ -77,21 +77,22 @@ func (o configOption) current() string {
 	return value
 }
 
-// modelOption finds the model selector. The category is optional in ACP, so an
-// option whose ID is "model" is accepted when no category identifies one.
-func modelOption(raw json.RawMessage) (configOption, bool) {
+// findOption finds the selector for a category such as "model" or "mode". The
+// category is optional in ACP, so an option with that ID is accepted when no
+// category identifies one.
+func findOption(raw json.RawMessage, category string) (configOption, bool) {
 	var items []json.RawMessage
 	_ = json.Unmarshal(raw, &items)
 	var named *configOption
 	for _, item := range items {
 		var option configOption
 		if json.Unmarshal(item, &option) != nil {
-			continue // A future option type must not hide the model selector.
+			continue // A future option type must not hide the selector.
 		}
-		if option.Category == "model" {
+		if option.Category == category {
 			return option, true
 		}
-		if option.ID == "model" && named == nil {
+		if option.ID == category && named == nil {
 			named = &option
 		}
 	}
@@ -104,18 +105,48 @@ func modelOption(raw json.RawMessage) (configOption, bool) {
 // SetModel selects an advertised model before the first prompt. It fails rather
 // than letting the turn run on a different model than the caller asked for.
 func (s *Session) SetModel(ctx context.Context, model string) error {
-	option, ok := modelOption(s.result.ConfigOptions)
+	option, ok := findOption(s.result.ConfigOptions, "model")
 	if !ok {
 		return fmt.Errorf("%w: agent offers no model selection", ErrModelUnavailable)
 	}
-	if !option.offers(model) {
-		return fmt.Errorf("%w: %q", ErrModelUnavailable, model)
+	return s.setOption(ctx, option, "model", model, ErrModelUnavailable)
+}
+
+// SetMode selects an advertised session mode, which usually decides what the
+// agent may do without asking. Like SetModel, it never falls back to another.
+func (s *Session) SetMode(ctx context.Context, mode string) error {
+	if option, ok := findOption(s.result.ConfigOptions, "mode"); ok {
+		return s.setOption(ctx, option, "mode", mode, ErrModeUnavailable)
 	}
-	if option.current() == model {
+	// Agents without configuration options use the older session modes.
+	var modes struct {
+		Current   string `json:"currentModeId"`
+		Available []struct {
+			ID string `json:"id"`
+		} `json:"availableModes"`
+	}
+	_ = json.Unmarshal(s.result.Modes, &modes)
+	for _, item := range modes.Available {
+		if item.ID != mode {
+			continue
+		}
+		if modes.Current == mode {
+			return nil
+		}
+		return s.client.transport.Call(ctx, "session/set_mode", map[string]string{"sessionId": string(s.id), "modeId": mode}, nil)
+	}
+	return fmt.Errorf("%w: %q", ErrModeUnavailable, mode)
+}
+
+func (s *Session) setOption(ctx context.Context, option configOption, category, value string, unavailable error) error {
+	if !option.offers(value) {
+		return fmt.Errorf("%w: %q", unavailable, value)
+	}
+	if option.current() == value {
 		return nil
 	}
 	var raw json.RawMessage
-	if err := s.client.transport.Call(ctx, "session/set_config_option", map[string]string{"sessionId": string(s.id), "configId": option.ID, "value": model}, &raw); err != nil {
+	if err := s.client.transport.Call(ctx, "session/set_config_option", map[string]string{"sessionId": string(s.id), "configId": option.ID, "value": value}, &raw); err != nil {
 		return err
 	}
 	var response struct {
@@ -124,9 +155,10 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return fmt.Errorf("%w: invalid configuration response", ErrProtocol)
 	}
-	if updated, ok := modelOption(response.ConfigOptions); !ok || updated.current() != model {
-		return fmt.Errorf("%w: agent did not switch to %q", ErrModelUnavailable, model)
+	if updated, ok := findOption(response.ConfigOptions, category); !ok || updated.current() != value {
+		return fmt.Errorf("%w: agent did not switch to %q", unavailable, value)
 	}
+	s.result.ConfigOptions = response.ConfigOptions
 	return nil
 }
 

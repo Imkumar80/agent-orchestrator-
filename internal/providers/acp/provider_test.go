@@ -309,7 +309,7 @@ func TestPermissionPolicies(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, _ := json.Marshal(out.snapshot())
-			expected := "permission:cancelled:"
+			expected := "permission:selected:reject" // "cancelled" would end the turn.
 			if decision == "allow" {
 				expected = "permission:selected:allow"
 			}

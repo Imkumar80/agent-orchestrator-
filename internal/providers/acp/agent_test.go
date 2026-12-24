@@ -129,11 +129,25 @@ func TestACPAgent(t *testing.T) {
 				}
 				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": "loaded history"}})
 				reply(message.ID, map[string]any{})
+			} else if mode == "session-modes" {
+				reply(message.ID, map[string]any{"sessionId": native, "modes": map[string]any{"currentModeId": "read-only", "availableModes": []any{map[string]any{"id": "read-only", "name": "Read-only"}, map[string]any{"id": "write", "name": "Write"}}}})
 			} else if strings.HasPrefix(mode, "models") {
 				reply(message.ID, map[string]any{"sessionId": native, "configOptions": modelOptions("strong")})
 			} else {
 				reply(message.ID, map[string]any{"sessionId": native})
 			}
+		case "session/set_mode":
+			var params struct {
+				Session string `json:"sessionId"`
+				Mode    string `json:"modeId"`
+			}
+			_ = json.Unmarshal(message.Params, &params)
+			if params.Session != native || params.Mode != "write" {
+				rpcError(message.ID, -32602, "wrong mode")
+				continue
+			}
+			update("current_mode_update", map[string]any{"currentModeId": params.Mode})
+			reply(message.ID, map[string]any{})
 		case "session/set_config_option":
 			var params struct {
 				Session string `json:"sessionId"`
@@ -197,12 +211,16 @@ func TestACPAgent(t *testing.T) {
 			if mode == "wrong-native" {
 				native = "foreign-session"
 			}
-			if mode == "permission" || mode == "permission-cancel" || mode == "permission-unknown" {
+			if mode == "permission" || mode == "permission-stop" || mode == "permission-cancel" || mode == "permission-unknown" {
 				if mode == "permission-unknown" {
 					send(map[string]any{"jsonrpc": "2.0", "id": "permission-1", "method": "session/request_permission", "params": map[string]any{"sessionId": native, "toolCall": map[string]any{"toolCallId": "tool-1"}, "options": []any{map[string]any{"optionId": "allow", "name": "unknown option", "kind": "future_kind"}}}})
 					continue
 				}
-				send(map[string]any{"jsonrpc": "2.0", "id": "permission-1", "method": "session/request_permission", "params": map[string]any{"sessionId": native, "toolCall": map[string]any{"toolCallId": "tool-1"}, "options": []any{map[string]any{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, map[string]any{"optionId": "reject", "name": "Reject once", "kind": "reject_once"}}}})
+				tool := json.RawMessage(`{"toolCallId":"tool-1"}`)
+				if custom := os.Getenv("ORCH_ACP_TOOL"); custom != "" {
+					tool = json.RawMessage(custom)
+				}
+				send(map[string]any{"jsonrpc": "2.0", "id": "permission-1", "method": "session/request_permission", "params": map[string]any{"sessionId": native, "toolCall": tool, "options": []any{map[string]any{"optionId": "always", "name": "Always", "kind": "allow_always"}, map[string]any{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, map[string]any{"optionId": "reject", "name": "Reject once", "kind": "reject_once"}}}})
 				continue
 			}
 			count := 3
@@ -295,7 +313,7 @@ func TestACPAgent(t *testing.T) {
 			reply(pending, map[string]any{"stopReason": reason})
 			pending = nil
 		case "":
-			if (mode == "permission" || mode == "permission-cancel" || mode == "permission-unknown") && pending != nil {
+			if (mode == "permission" || mode == "permission-stop" || mode == "permission-cancel" || mode == "permission-unknown") && pending != nil {
 				var result struct {
 					Outcome struct{ Outcome, OptionID string }
 				}
@@ -306,6 +324,11 @@ func TestACPAgent(t *testing.T) {
 				}
 				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
 				permissionAnswered = true
+				if mode == "permission-stop" { // As Codex does when a command is declined.
+					reply(pending, map[string]any{"stopReason": "cancelled"})
+					pending = nil
+					continue
+				}
 				if mode == "permission-cancel" && cancelRequested {
 					reply(pending, map[string]any{"stopReason": "cancelled"})
 					pending = nil

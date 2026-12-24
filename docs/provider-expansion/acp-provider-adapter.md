@@ -1,5 +1,8 @@
 # Generic ACP subprocess adapter
 
+This is the record of the original phase. For real-agent results, modes and the
+current permission policies, see [real-acp.md](real-acp.md) and ADR 0015.
+
 Phase 13C connects the audited ACP v1 foundation and shared process supervisor
 to the existing provider port. No OpenCode or Hermes runtime has been verified
 by this phase. Controlled Go subprocesses exercise the protocol without model

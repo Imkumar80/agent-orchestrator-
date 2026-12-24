@@ -376,7 +376,7 @@ go run ./cmd/server
 | `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message or output line, 64 KiB to 64 MiB. A longer one fails the task. |
 | `ORCHESTRATOR_AGENT_ENV` | Empty | Comma-separated names of secret-looking variables that agents may see. |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
-| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json`). |
+| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Non-Codex entries require explicit generic ACP definitions. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json` and [Using a real ACP agent](docs/provider-expansion/real-acp.md)). |
 | `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
 | `CODEX_MODEL` | Codex CLI setting | Optional model for the built-in Codex adapter. |
 | `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Grace period for server shutdown and session cleanup. |
@@ -508,7 +508,7 @@ Events are live-only and held in memory. They are not replayed after reconnect o
 
 ## Current limitations
 
-- Codex is built in; the generic ACP adapter is implemented, but each real agent/version still needs separate runtime verification. Catalogued provider names alone do not imply compatibility or readiness.
+- Codex is built in. The generic ACP adapter has been verified with one real agent, codex-acp 2.18.0 on Windows ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
 - The optional API token is all-or-nothing: there are no users, roles or TLS. Do not expose the API to an untrusted network.
 - `/health` checks process liveness only, not readiness.
 - Session state is persisted in SQLite, but event history is not.
