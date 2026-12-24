@@ -9,5 +9,7 @@
   "drain_timeout": "5s",
   "event_timeout": "1s",
   "buffer": 256,
-  "model": ""
+  "model": "",
+  "mode": "workspace-write",
+  "permission_policy": "deny"
 }

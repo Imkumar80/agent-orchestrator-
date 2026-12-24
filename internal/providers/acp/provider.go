@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,8 @@ type execution struct {
 	cleanup             process.CleanupOutcome
 	cleanupErr          error
 	stderrBytes         atomic.Int64
+	refused             atomic.Int64 // Permission requests that were not granted.
+	directory           string       // The task's working directory.
 	stderrTail          []byte
 	stderrDone          chan struct{}
 	readerResults       chan process.ReaderResult
@@ -153,7 +156,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	life, lifeCancel := context.WithCancel(context.Background())
 	permissionCtx, permissionCancel := context.WithCancel(context.Background())
 	eventCtx, eventCancel := context.WithCancel(context.Background())
-	r := &execution{ref: ports.SessionRef{SessionID: request.SessionID}, stage: "starting", startCancel: startCancel, lifetimeCancel: lifeCancel, permissionCtx: permissionCtx, permissionCancel: permissionCancel, eventCtx: eventCtx, eventCancel: eventCancel, intent: make(chan struct{}), done: make(chan struct{}), promptAcquired: make(chan struct{}), faultSignal: make(chan struct{}), stderrDone: make(chan struct{}), updatesDone: make(chan struct{}), aux: make(chan json.RawMessage, p.config.Buffer), nativeReady: make(chan struct{}), cancelDone: make(chan struct{}), readerResults: make(chan process.ReaderResult, 2)}
+	r := &execution{ref: ports.SessionRef{SessionID: request.SessionID}, directory: request.Task.WorkingDirectory, stage: "starting", startCancel: startCancel, lifetimeCancel: lifeCancel, permissionCtx: permissionCtx, permissionCancel: permissionCancel, eventCtx: eventCtx, eventCancel: eventCancel, intent: make(chan struct{}), done: make(chan struct{}), promptAcquired: make(chan struct{}), faultSignal: make(chan struct{}), stderrDone: make(chan struct{}), updatesDone: make(chan struct{}), aux: make(chan json.RawMessage, p.config.Buffer), nativeReady: make(chan struct{}), cancelDone: make(chan struct{}), readerResults: make(chan process.ReaderResult, 2)}
 	p.mu.Lock()
 	if p.runs[request.SessionID] != nil {
 		p.mu.Unlock()
@@ -290,6 +293,12 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	native := nativeSession.Info().ID
 	if !validNativeID(string(native)) {
 		return ref, failure("invalid_native_session_id", protocol.ErrProtocol)
+	}
+	// The mode comes first, because it may change which models are offered.
+	if p.config.Mode != "" {
+		if err = nativeSession.SetMode(startup, p.config.Mode); err != nil {
+			return ref, err
+		}
 	}
 	model := p.config.Model
 	if request.Task.Model != "" {
@@ -573,36 +582,62 @@ func stopped(ch <-chan struct{}) bool {
 		return false
 	}
 }
+
 func (p *Provider) permissions(r *execution) protocol.PermissionHandler {
 	return func(ctx context.Context, req protocol.PermissionRequest) (protocol.PermissionOutcome, error) {
-		denied := protocol.PermissionOutcome{Outcome: "cancelled"}
-		data, _ := json.Marshal(map[string]any{"kind": "permission_request", "option_count": len(req.Options)})
+		outcome, err := p.decide(ctx, r, req)
+		tool := permissionToolOf(req)
+		decision := "cancelled"
+		for _, option := range req.Options {
+			if outcome.Outcome == "selected" && option.OptionID == outcome.OptionID {
+				decision = option.Kind
+			}
+		}
+		if !strings.HasPrefix(decision, "allow_") && !stopped(r.intent) {
+			r.refused.Add(1)
+		}
+		data, _ := json.Marshal(map[string]any{"kind": "permission_request", "option_count": len(req.Options), "tool_call_id": tool.ID, "tool_kind": tool.Kind, "policy": p.config.PermissionPolicy, "decision": decision})
 		select {
 		case r.aux <- data:
 		default:
 			r.fail(protocol.ErrBackpressure)
-			return denied, protocol.ErrBackpressure
+			return protocol.PermissionOutcome{Outcome: "cancelled"}, protocol.ErrBackpressure
 		}
-		if p.config.PermissionPolicy != DelegatePermissions || stopped(r.intent) {
-			return denied, nil
-		}
-		call, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(r.permissionCtx, cancel)
-		defer stop()
-		defer cancel()
-		if r.permissionCtx.Err() != nil {
-			return denied, nil
-		}
-		r.mu.Lock()
-		ref := r.ref
-		r.mu.Unlock()
-		if ref.NativeProviderSessionID == "" {
-			return denied, nil
-		}
-		out, err := p.config.PermissionHandler(call, ref, req)
-		if call.Err() != nil || stopped(r.intent) {
-			return denied, nil
-		}
-		return out, err
+		return outcome, err
 	}
+}
+
+func (p *Provider) decide(ctx context.Context, r *execution, req protocol.PermissionRequest) (protocol.PermissionOutcome, error) {
+	cancelled := protocol.PermissionOutcome{Outcome: "cancelled"}
+	if stopped(r.intent) {
+		return cancelled, nil
+	}
+	switch p.config.PermissionPolicy {
+	case AllowEdits:
+		if editsOnlyInside(r.directory, permissionToolOf(req)) {
+			return choose(req, "allow_once"), nil
+		}
+		return refuse(req), nil
+	case DelegatePermissions:
+	default:
+		return refuse(req), nil
+	}
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.permissionCtx, cancel)
+	defer stop()
+	defer cancel()
+	if r.permissionCtx.Err() != nil {
+		return cancelled, nil
+	}
+	r.mu.Lock()
+	ref := r.ref
+	r.mu.Unlock()
+	if ref.NativeProviderSessionID == "" {
+		return cancelled, nil
+	}
+	out, err := p.config.PermissionHandler(call, ref, req)
+	if call.Err() != nil || stopped(r.intent) {
+		return cancelled, nil
+	}
+	return out, err
 }

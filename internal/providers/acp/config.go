@@ -40,7 +40,11 @@ type PermissionPolicy string
 type PermissionHandler func(context.Context, ports.SessionRef, protocol.PermissionRequest) (protocol.PermissionOutcome, error)
 
 const (
-	DenyPermissions     PermissionPolicy = "deny"
+	// DenyPermissions refuses every request.
+	DenyPermissions PermissionPolicy = "deny"
+	// AllowEdits approves, one at a time, file edits inside the task's directory
+	// and refuses everything else, such as commands and network access.
+	AllowEdits          PermissionPolicy = "allow_edits"
 	DelegatePermissions PermissionPolicy = "callback"
 )
 
@@ -63,6 +67,7 @@ type Config struct {
 	AuthMethodID      string             // Explicit selection only; empty does not authenticate.
 	LoadSessionID     protocol.SessionID // Explicit conversation load on a NEW task.
 	Model             string             // Must be offered by the agent; empty keeps its default.
+	Mode              string             // Must be offered by the agent; empty keeps its default.
 	Publisher         ports.EventPublisher
 }
 
@@ -137,13 +142,13 @@ func validateConfig(c Config) (Config, error) {
 	if c.PermissionPolicy == "" {
 		c.PermissionPolicy = DenyPermissions
 	}
-	if c.PermissionPolicy != DenyPermissions && c.PermissionPolicy != DelegatePermissions {
+	if c.PermissionPolicy != DenyPermissions && c.PermissionPolicy != AllowEdits && c.PermissionPolicy != DelegatePermissions {
 		return c, errors.New("unsupported ACP permission policy")
 	}
 	if c.PermissionPolicy == DelegatePermissions && c.PermissionHandler == nil {
 		return c, errors.New("ACP callback permission policy requires a handler")
 	}
-	if c.PermissionPolicy == DenyPermissions && c.PermissionHandler != nil {
+	if c.PermissionPolicy != DelegatePermissions && c.PermissionHandler != nil {
 		return c, errors.New("ACP permission handler requires explicit callback policy")
 	}
 	if c.LoadSessionID != "" && !validNativeID(string(c.LoadSessionID)) {

@@ -75,6 +75,8 @@ func failureReason(err error, stop protocol.StopReason) string {
 		return fmt.Sprintf("the agent returned error %d%s: %s", rpc.Code, method, rpc.Message)
 	case errors.Is(err, protocol.ErrModelUnavailable):
 		return "the agent does not offer the requested model"
+	case errors.Is(err, protocol.ErrModeUnavailable):
+		return "the agent does not offer the requested mode"
 	case errors.Is(err, protocol.ErrVersionMismatch):
 		return "the agent does not support ACP version 1"
 	case errors.Is(err, protocol.ErrFrameTooLarge):
@@ -359,6 +361,9 @@ func (p *Provider) finalize(r *execution, result protocol.PromptResult, promptEr
 		if outcome != nil && outcome != context.Canceled {
 			var coded *Failure
 			reason := failureReason(errors.Join(promptErr, fault), result.StopReason)
+			if count := r.refused.Load(); count > 0 {
+				reason += fmt.Sprintf(" after %d permission request(s) were refused by policy %q", count, p.config.PermissionPolicy)
+			}
 			if r.root.HasExitCode && !r.cleanup.TerminationRequested && r.root.ExitCode != 0 {
 				reason += fmt.Sprintf(" (exit status %d)", r.root.ExitCode)
 			}
