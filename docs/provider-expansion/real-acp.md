@@ -61,6 +61,38 @@ only sees what the agent asks about. The agent's own mode decides what it asks.
 Each decision is published as a `permission_request` event with the tool's kind but
 not its command.
 
+### Codex in `read-only` mode
+
+In this mode Codex may change a file with a shell command instead of its patch tool.
+`allow_edits` approves the patch tool's edit requests inside the worktree, but refuses
+commands. Observed with codex-acp 2.18.0 and `gpt-6-luna`:
+
+| Runs in `read-only` | How Codex edited | Result |
+|---|---|---|
+| One solo, one beside Antigravity and Claude | Shell command, its own choice | Refused; the turn ended |
+| One solo | Shell command, as the task asked | Refused; the turn ended |
+| One solo | Patch tool, as the task asked | Approved; the tests passed |
+
+- **Why a refusal ended the turn:** in the two solo refusals, whose raw messages were
+  saved, the only option to refuse was `cancel` (kind `reject_once`), which stops Codex's
+  turn. The run with three agents ended the same way. Codex decides which options it
+  offers, so other requests may differ.
+- **Not a concurrency bug:** the same thing happened in solo runs.
+- **Not an adapter bug:** Codex itself labelled the call `execute`. The adapter kept that
+  label and answered with a valid refusal.
+- **Not a failed test:** the session fails, so the tests do not run. `runs.jsonl` shows
+  `agent_outcome` `failed` and `verification` `not_run`.
+
+Why Codex chose the shell is unknown, and not every `read-only` task will do so.
+
+| You want | Use |
+|---|---|
+| Normal use | `workspace-write`. Codex edits its worktree without asking; review the diff before `accept`. |
+| Approval of each edit by the policy | `read-only` with `allow_edits`, and add to the task: "Edit the file with your patch tool, not with a shell command." This worked in the one run that tried it, but is not guaranteed. |
+
+Do not work around this by making `allow_edits` approve shell commands. What a command
+will do cannot be told reliably from its text.
+
 ## What was verified
 
 | Behaviour | Real codex-acp | Fake agent |
@@ -259,7 +291,7 @@ reliable retries are in general, with vague failures or with larger tasks.
 | Message | What to do |
 |---|---|
 | `the agent does not offer the requested model` or `mode` | Use a value that the agent and your account offer |
-| `... permission request(s) ... were not granted` or `were refused by policy` | Use a mode that fits the task, or `allow_edits` |
+| `... permission request(s) ... were not granted` or `were refused by policy` | Use a mode that fits the task, or `allow_edits`. For Codex, see [`read-only` mode](#codex-in-read-only-mode) |
 | The model is not supported with your account | Set `model`; the bridge otherwise uses your Codex default |
 | `the agent does not offer the requested thinking level for this model` | Use a level that `doctor --probe` lists, or remove `thinking_level` |
 | Antigravity: `doctor` shows `auth=unknown` | Expected; its login cannot be checked. `run` still works, but the dashboard lets you select it only after `doctor --test-model antigravity --confirm-cost`, which uses tokens |
