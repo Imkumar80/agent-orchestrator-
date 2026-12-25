@@ -206,11 +206,39 @@ On Windows, Antigravity keeps its login in Windows Credential Manager, as
 | Cancel during a reply: `interrupted` in 0.1 s, processes ended, tokens reported | Yes, 1.6.2 | Yes |
 | `thinking_level` set to `low`, and `doctor --probe` with it | Yes, 1.6.4 | Yes |
 | Task that changes nothing: NOT PASSED, no retry | Yes, 1.6.4 | Yes |
+| Tests fail, one retry passes them, and the result is accepted | Yes, 1.6.4, once | Yes |
+| Every attempt fails its tests | No | Yes |
 | Cancel during a command or an edit | No | No |
-| Failed tests, retries, server crash, large tasks, other agents at the same time, Linux | No | Partly |
+| Server crash, large tasks, other agents at the same time, Linux | No | Partly |
 
-The two coding tasks, fixes of one and three lines, used about 26,000 and 39,000 tokens,
-much of it cached input. It is not known whether `--disable-telemetry` turns off all telemetry.
+Two coding tasks without a retry, fixes of one and three lines, used about 26,000 and
+39,000 tokens, much of it cached input. It is not known whether `--disable-telemetry`
+turns off all telemetry.
+
+### The retry test
+
+Run on 2026-12-25 with Antigravity 1.6.4, Gemini Hydrogen, low thinking, `default` mode,
+`allow_edits` and `--attempts 2`, in a disposable repository.
+
+The task was to write a small function, `Slug`. An acceptance test outside the repository
+also required a length limit that **the task deliberately did not mention**, so that the
+first attempt would really fail. The agent could learn the limit only from the test output.
+
+| | Attempt 1 | Attempt 2 |
+|---|---|---|
+| Change | Correct, but without the limit | Added the limit |
+| `go test ./...` | Failed: `TestSlugLength` | Passed |
+| Tokens | 39,103 | 40,087 |
+
+- In total 38 seconds and 79,190 tokens: 35,508 new input, 41,917 cached input and
+  1,765 output.
+- Only `slug.go` changed. `accept` merged it into the disposable repository's `main`, and
+  the tests passed again there.
+- No processes were left, and the server stayed healthy. The Google login was not
+  renewed this time.
+
+This is **one success on a small task with a clear failure message**. It does not show how
+reliable retries are in general, with vague failures or with larger tasks.
 
 ## Limits
 
@@ -218,6 +246,14 @@ much of it cached input. It is not known whether `--disable-telemetry` turns off
   only between attempts, and a cancelled turn may report no usage.
 - ACP Codex does not get the Go build cache that the built-in adapter sets up, so
   `go test` inside its sandbox may fail or rebuild everything.
+- A retry with an ACP agent starts a new conversation. The agent gets the original task, the
+  test output and the code of the earlier attempt, but does not remember that attempt. In
+  the [retry test](#the-retry-test) the retry cost about as many tokens as the first attempt.
+- `NOT PASSED` is only the final result of a run, with any agent. When a retry passes, the
+  earlier failure is seen only in the test output on screen. `runs.jsonl` keeps the number
+  of attempts and the final result, not each attempt's result or session.
+- A session's `completed` status means that the agent finished, **not that the tests
+  passed**. Each retry also has a task ID of its own that `runs.jsonl` does not contain.
 - The client offers no file-system, terminal, MCP or elicitation methods.
 
 ## Troubleshooting
