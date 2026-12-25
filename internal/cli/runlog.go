@@ -32,6 +32,21 @@ type runRecord struct {
 	TokensKnown   bool                 `json:"tokens_known"`
 	Passed        bool                 `json:"passed"`
 	Error         string               `json:"error,omitempty"`
+	// AttemptResults is missing from lines written by older versions.
+	AttemptResults []attemptRecord `json:"attempt_results,omitempty"`
+}
+
+// attemptRecord says separately how the agent ended and what the tests said.
+type attemptRecord struct {
+	Attempt int `json:"attempt"`
+	// TaskID is the run's own ID for the first attempt; each retry has another.
+	TaskID    domain.TaskID     `json:"task_id"`
+	SessionID *domain.SessionID `json:"session_id"` // null when no session is known.
+	// AgentOutcome is the session's final status, "not_started" or "unknown".
+	AgentOutcome string             `json:"agent_outcome"`
+	Verification string             `json:"verification"` // "passed", "failed" or "not_run".
+	Usage        *domain.TokenUsage `json:"usage"`        // null when not reported.
+	Reason       string             `json:"reason,omitempty"`
 }
 
 func appendRunRecord(path string, record runRecord) error {

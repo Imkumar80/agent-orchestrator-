@@ -249,11 +249,9 @@ reliable retries are in general, with vague failures or with larger tasks.
 - A retry with an ACP agent starts a new conversation. The agent gets the original task, the
   test output and the code of the earlier attempt, but does not remember that attempt. In
   the [retry test](#the-retry-test) the retry cost about as many tokens as the first attempt.
-- `NOT PASSED` is only the final result of a run, with any agent. When a retry passes, the
-  earlier failure is seen only in the test output on screen. `runs.jsonl` keeps the number
-  of attempts and the final result, not each attempt's result or session.
 - A session's `completed` status means that the agent finished, **not that the tests
-  passed**. Each retry also has a task ID of its own that `runs.jsonl` does not contain.
+  passed**. The server does not know the test result; `runs.jsonl` has it for each attempt
+  ([format](../../README.md#run-a-task-and-test-the-result)).
 - The client offers no file-system, terminal, MCP or elicitation methods.
 
 ## Troubleshooting

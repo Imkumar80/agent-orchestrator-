@@ -314,9 +314,26 @@ Codex runs in a sandbox that cannot write to your Go build cache, so it gets its
 shared by all runs, in `agent-orchestrator/agent-cache` under your user cache directory.
 It is safe to delete when no agent is running.
 
-Each finished run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
+An attempt that does not pass is reported before the next one starts, for example
+`Attempt 1: NOT PASSED — tests failed: exit status 1`. The final `Result` line is about
+the whole run.
+
+Each run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
 directory: the task text, whether `--context` was on, its estimated size, the tokens used
 and the result. It stays on your computer, so you can compare runs with and without it.
+`attempts` is the number of attempts, and `attempt_results` describes each one:
+
+| Field | Meaning |
+| --- | --- |
+| `attempt` | 1 for the first attempt |
+| `task_id` | The run's own ID for the first attempt. Each retry has another ID; `accept` takes only the run's. |
+| `session_id` | For `session get`; `null` when no session is known |
+| `agent_outcome` | How the agent ended: `completed`, `failed`, `interrupted`, `not_started`, or `unknown` when that could not be confirmed. `completed` does not mean that the tests passed. |
+| `verification` | What your test command said: `passed`, `failed` or `not_run` |
+| `usage` | Tokens of this attempt, cached input included in `input_tokens`; `null` when no final count was reported |
+| `reason` | Why the attempt did not pass, without the test output. Missing when it passed. |
+
+Lines written by older versions have no `attempt_results`, and `accept` still reads them.
 
 **The test command is not sandboxed.** It runs the agent's code with your own
 permissions, so use `run` only where you would run that code yourself.
