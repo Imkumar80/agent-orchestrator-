@@ -26,6 +26,9 @@ const runUsage = "usage: agent-orchestrator run --description TEXT [--provider N
 // maxFailureBytes limits how much test output is sent back to the agent.
 const maxFailureBytes = 4000
 
+// maxReasonBytes limits the reason recorded for one attempt.
+const maxReasonBytes = 500
+
 var (
 	runPollInterval = 500 * time.Millisecond
 	// runPollPatience is how long the server may fail to report on a session.
@@ -138,6 +141,27 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	var failure error
 	var used domain.TokenUsage
 	usageKnown := true
+	// closeAttempt records why the latest attempt did not pass, if it did not.
+	closeAttempt := func() {
+		if failure != nil {
+			latest := &record.AttemptResults[len(record.AttemptResults)-1]
+			latest.Reason = clip(failure.Error(), maxReasonBytes)
+			fmt.Fprintf(r.Out, "Attempt %d: NOT PASSED — %v\n", latest.Attempt, failure)
+		}
+	}
+	finish := func() {
+		closeAttempt()
+		record.Seconds = int(time.Since(started).Seconds())
+		record.TotalTokens, record.OutputTokens = used.Total(), used.OutputTokens
+		record.NewInput, record.CachedInput = used.InputTokens-used.CachedInputTokens, used.CachedInputTokens
+		record.TokensKnown, record.Passed = usageKnown, failure == nil
+		if failure != nil {
+			record.Error = failure.Error()
+		}
+		if err := appendRunRecord(filepath.Join(cache, "agent-orchestrator", "runs.jsonl"), record); err != nil {
+			fmt.Fprintf(r.Err, "warning: could not record this run: %v\n", err)
+		}
+	}
 	task := domain.Task{ID: id, Description: *description, Provider: name, WorkingDirectory: worktree, Model: *model, Context: found.Text}
 	for attempt := 1; ; attempt++ {
 		if attempt > 1 {
@@ -149,11 +173,24 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			task.Model = *strongModel
 		}
 		record.Attempts = attempt
+		record.AttemptResults = append(record.AttemptResults, attemptRecord{Attempt: attempt, TaskID: task.ID, AgentOutcome: "unknown", Verification: "not_run"})
+		current := &record.AttemptResults[attempt-1]
 		task.CreatedAt = time.Now().UTC()
 		response, err := c.CreateTask(ctx, task)
 		if err != nil {
-			return fmt.Errorf("start attempt %d (worktree kept at %s): %w", attempt, worktree, startFailure(ctx, c, task.ID, err))
+			failure = fmt.Errorf("start attempt %d (worktree kept at %s): %w", attempt, worktree, startFailure(ctx, c, task.ID, err))
+			var answered *client.APIError
+			if errors.As(err, &answered) {
+				current.AgentOutcome = "not_started"
+				if answered.SessionID != "" {
+					current.SessionID = &answered.SessionID
+				}
+			}
+			usageKnown = false
+			finish()
+			return failure
 		}
+		current.SessionID = &response.Session.ID
 		label := string(name)
 		if task.Model != "" {
 			label += " (" + task.Model + ")"
@@ -166,8 +203,12 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		refusals := countRefusals(ctx, c, response.Session.ID)
 		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, limit)
 		if err != nil {
-			return fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
+			failure = fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
+			usageKnown = false
+			finish()
+			return failure
 		}
+		current.AgentOutcome, current.Usage = string(session.Status), session.Usage
 		if session.Usage != nil {
 			used = used.Add(*session.Usage)
 			fmt.Fprintf(r.Out, "Tokens: %s\n", usageText(*session.Usage))
@@ -217,16 +258,22 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		testErr := command.Run()
 		if testErr == nil {
 			failure = nil
+			current.Verification = "passed"
 			// Leave only the agent's work, so accept can tell later edits apart.
 			if err := dropUnstaged(ctx, worktree); err != nil {
 				return err
 			}
 			break
 		}
-		failure = fmt.Errorf("tests failed: %w", testErr)
 		var exit *exec.ExitError
-		if ctx.Err() != nil || !errors.As(testErr, &exit) || attempt == *attempts {
+		if ctx.Err() != nil || !errors.As(testErr, &exit) {
+			failure = fmt.Errorf("the test command did not finish: %w", testErr)
 			break // Another attempt cannot fix a command that did not run.
+		}
+		failure = fmt.Errorf("tests failed: %w", testErr)
+		current.Verification = "failed"
+		if attempt == *attempts {
+			break
 		}
 		if *budget > 0 && !usageKnown {
 			failure = fmt.Errorf("%w; stopped because %s did not report tokens for the budget", failure, name)
@@ -240,6 +287,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if err := dropUnstaged(ctx, worktree); err != nil {
 			return err
 		}
+		closeAttempt()
 		task.Context = "" // Out of date once the agent has changed the code.
 		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(output.String(), maxFailureBytes)
 		if canContinue {
@@ -249,16 +297,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		}
 	}
 
-	record.Seconds = int(time.Since(started).Seconds())
-	record.TotalTokens, record.OutputTokens = used.Total(), used.OutputTokens
-	record.NewInput, record.CachedInput = used.InputTokens-used.CachedInputTokens, used.CachedInputTokens
-	record.TokensKnown, record.Passed = usageKnown, failure == nil
-	if failure != nil {
-		record.Error = failure.Error()
-	}
-	if err := appendRunRecord(filepath.Join(cache, "agent-orchestrator", "runs.jsonl"), record); err != nil {
-		fmt.Fprintf(r.Err, "warning: could not record this run: %v\n", err)
-	}
+	finish()
 
 	diff, err := git(ctx, worktree, "diff", "--cached", base)
 	if err != nil {

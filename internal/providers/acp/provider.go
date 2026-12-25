@@ -310,6 +310,11 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 			return ref, err
 		}
 	}
+	if p.config.ThinkingLevel != "" {
+		if err = nativeSession.SetThinkingLevel(startup, p.config.ThinkingLevel); err != nil {
+			return ref, err
+		}
+	}
 	r.mu.Lock()
 	r.session = nativeSession
 	r.ref.NativeProviderSessionID = string(native)

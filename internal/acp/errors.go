@@ -22,6 +22,8 @@ var (
 	ErrModelUnavailable = errors.New("ACP model is unavailable")
 	// ErrModeUnavailable means the agent did not offer or apply a requested mode.
 	ErrModeUnavailable = errors.New("ACP mode is unavailable")
+	// ErrThinkingLevelUnavailable means the agent did not offer or apply a requested thinking level.
+	ErrThinkingLevelUnavailable = errors.New("ACP thinking level is unavailable")
 )
 
 // DefaultMaxFrameBytes is the largest message accepted when none is configured.

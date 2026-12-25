@@ -40,3 +40,19 @@ func TestAgentEnvironmentWithholdsSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentWithoutALoginGetsNoProviderKeys(t *testing.T) {
+	names := []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
+	for _, name := range names {
+		t.Setenv(name, "secret-value")
+	}
+	environment, withheld := AgentEnvironment("", nil)
+	if strings.Contains(strings.Join(environment, "\n"), "secret-value") {
+		t.Error("a key was passed on")
+	}
+	for _, name := range names {
+		if !slices.Contains(withheld, name) {
+			t.Errorf("%s was not reported as withheld", name)
+		}
+	}
+}

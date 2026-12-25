@@ -84,8 +84,8 @@ Run it only after deciding to approve that usage:
 
 Readiness evidence is scoped to this daemon and deployment, not a permanent model
 entitlement. The test checks a completed provider task; it is not an exhaustive
-model/tool certification. Claude and Codex have completed real tasks through ACP, with
-the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
+model/tool certification. Claude and Codex have completed real tasks through ACP, and
+Google Antigravity a few small ones (experimental), with the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
 OpenCode/Hermes live compatibility is not claimed.
 
 The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
@@ -314,9 +314,26 @@ Codex runs in a sandbox that cannot write to your Go build cache, so it gets its
 shared by all runs, in `agent-orchestrator/agent-cache` under your user cache directory.
 It is safe to delete when no agent is running.
 
-Each finished run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
+An attempt that does not pass is reported before the next one starts, for example
+`Attempt 1: NOT PASSED — tests failed: exit status 1`. The final `Result` line is about
+the whole run.
+
+Each run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
 directory: the task text, whether `--context` was on, its estimated size, the tokens used
 and the result. It stays on your computer, so you can compare runs with and without it.
+`attempts` is the number of attempts, and `attempt_results` describes each one:
+
+| Field | Meaning |
+| --- | --- |
+| `attempt` | 1 for the first attempt |
+| `task_id` | The run's own ID for the first attempt. Each retry has another ID; `accept` takes only the run's. |
+| `session_id` | For `session get`; `null` when no session is known |
+| `agent_outcome` | How the agent ended: `completed`, `failed`, `interrupted`, `not_started`, or `unknown` when that could not be confirmed. `completed` does not mean that the tests passed. |
+| `verification` | What your test command said: `passed`, `failed` or `not_run` |
+| `usage` | Tokens of this attempt, cached input included in `input_tokens`; `null` when no final count was reported |
+| `reason` | Why the attempt did not pass, without the test output. Missing when it passed. |
+
+Lines written by older versions have no `attempt_results`, and `accept` still reads them.
 
 **The test command is not sandboxed.** It runs the agent's code with your own
 permissions, so use `run` only where you would run that code yourself.
@@ -509,7 +526,7 @@ Events are live-only and held in memory. They are not replayed after reconnect o
 
 ## Current limitations
 
-- Codex is built in. The generic ACP adapter has been verified with one real agent, codex-acp 2.18.0 on Windows ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
+- Codex is built in. The generic ACP adapter has been verified on Windows only: with codex-acp 2.18.0, claude-agent-acp 0.119.2 and, in a few small tasks, Antigravity CLI 1.6.2 and 1.6.4 ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
 - The optional API token is all-or-nothing: there are no users, roles or TLS. Do not expose the API to an untrusted network.
 - `/health` checks process liveness only, not readiness.
 - Session state is persisted in SQLite, but event history is not.

@@ -443,6 +443,7 @@ func printProvider(w io.Writer, p readiness.Provider) {
 		fmt.Fprintf(w, "  Agent: %s %s (runtime label: %s)\n", cmp.Or(a.Name, "did not identify itself"), a.Version, cmp.Or(a.Runtime, "none"))
 		fmt.Fprintf(w, "  Modes: %s (agent default: %s)\n", list(a.Modes), cmp.Or(a.Mode, "unknown"))
 		fmt.Fprintf(w, "  Models: %s (agent default: %s)\n", list(a.Models), cmp.Or(a.Model, "unknown"))
+		fmt.Fprintf(w, "  Thinking levels: %s (agent default: %s)\n", list(a.ThinkingLevels), cmp.Or(a.ThinkingLevel, "unknown"))
 		fmt.Fprintf(w, "  Load session: %t; session capabilities: %s\n", a.LoadSession, list(a.SessionCapabilities))
 		fmt.Fprintln(w, "  Streaming, cancellation and permission requests are part of ACP v1 but not advertised; token usage is not advertised. Only a real task shows whether they work.")
 	}

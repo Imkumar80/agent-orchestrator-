@@ -1,8 +1,8 @@
 # ACP runtime configuration
 
 Any program that speaks ACP v1 over stdin and stdout can be configured. **Being
-accepted by the configuration does not mean it works:** only codex-acp 2.18.0 and claude-agent-acp 0.119.2 have
-been run for real ([results](real-acp.md)).
+accepted by the configuration does not mean it works:** only codex-acp 2.18.0,
+claude-agent-acp 0.119.2 and Antigravity CLI 1.6.2 and 1.6.4 (a few small tasks) have been run for real ([results](real-acp.md)).
 
 Set `ORCHESTRATOR_ACP_CONFIG` to one JSON object, or to an array with one object per
 provider name, and list the names in `ORCHESTRATOR_ENABLED_PROVIDERS`. The setup
@@ -20,6 +20,7 @@ profile accepts the same object as `acp`.
 | `directory` | The task's | Absolute folder to launch in. The agent's session always uses the task's folder. |
 | `transport` | `stdio` | The only transport implemented |
 | `mode`, `model` | The agent's own | Must be offered by the agent, or tasks do not start |
+| `thinking_level` | The agent's own | Must be offered by the agent for the selected model, or tasks do not start. Names differ between agents; `low`, `medium` and `high` are common. |
 | `permission_policy` | `deny` | `deny` or `allow_edits` ([details](real-acp.md#mode-and-permissions)) |
 | `startup_timeout` | `2m` | For launching, connecting and creating the session |
 | `shutdown_timeout`, `drain_timeout`, `event_timeout` | `2s`, `2s`, `1s` | For stopping, reading remaining output, and publishing one event |
@@ -94,12 +95,13 @@ lists the agent but does not let you select it until a model test has passed
 ## What an agent supports
 
 `doctor --probe` starts the agent and creates a session without calling a model. It
-shows what the agent advertises, and reports an error if the configured `mode` or
-`model` is not offered. `provider list --json` includes the last probe's result.
+shows what the agent advertises, and reports an error if the configured `mode`, `model`
+or `thinking_level` is not offered. With a `thinking_level`, it selects the configured
+`model` first, because the model decides which levels exist. `provider list --json` includes the last probe's result.
 
 | Feature | How it is known |
 |---|---|
-| Modes, models, loading sessions, other session features | Advertised by the agent |
+| Modes, models, thinking levels, loading sessions, other session features | Advertised by the agent |
 | Streaming, cancellation, permission requests | Part of ACP v1, but no agent advertises them. Only a real task shows whether they work. An agent that ignores cancellation is terminated. |
 | Token usage | Not advertised. If an agent never reports it, tokens stay blank and `run --budget` stops after the first attempt with a warning. |
 

@@ -55,6 +55,8 @@ type ACPAgent struct {
 	Mode                string   `json:"mode,omitempty"` // The agent's own default.
 	Models              []string `json:"models"`
 	Model               string   `json:"model,omitempty"`
+	ThinkingLevels      []string `json:"thinking_levels"`
+	ThinkingLevel       string   `json:"thinking_level,omitempty"`
 	LoadSession         bool     `json:"load_session"`
 	SessionCapabilities []string `json:"session_capabilities"`
 	Streaming           string   `json:"streaming"`
@@ -77,6 +79,8 @@ func describe(runtime string, initialization protocol.InitializeResult, session 
 	agent.Modes, agent.Mode = printables(values), printable(current)
 	values, current = session.Offers("model")
 	agent.Models, agent.Model = printables(values), printable(current)
+	values, current = session.Offers("thought_level")
+	agent.ThinkingLevels, agent.ThinkingLevel = printables(values), printable(current)
 	values = nil
 	for name, value := range initialization.AgentCapabilities.SessionCapabilities {
 		if name != "_meta" && string(value) != "null" {
@@ -285,7 +289,7 @@ func CheckProvider(parent context.Context, c config.Config, name domain.AgentPro
 	}
 	login := definition.LoginProvider()
 	if login == "" {
-		v.Authentication.Detail = "No login is configured for this agent, so none was checked."
+		v.Authentication = Fact{State: "unknown", Detail: "No login is configured for this agent, so none was checked.", Remediation: "This agent's login cannot be checked here. Sign in with its own program; only a completed task shows that the login works."}
 	}
 	if login == domain.ProviderCodex {
 		// The ACP bridge shares the Codex CLI's login. CODEX_PATH selects the CLI
@@ -450,7 +454,7 @@ func (s *stream) Close() error {
 }
 
 // acpProbe creates a session without prompting it. It reports what the agent
-// offers and which configured choices ("mode", "model") are not among them.
+// offers and which configured choices (mode, model, thinking level) are not among them.
 func acpProbe(ctx context.Context, executable string, args []string, work string, env []string, definition *config.ACPProcess) (agent *ACPAgent, unavailable string, initialized bool) {
 	authMethod := definition.AuthMethodID
 	p, err := (process.Supervisor{}).Start(process.Spec{Context: ctx, Executable: executable, Args: args, Directory: work, Environment: env, InteractiveStdin: true})
@@ -486,6 +490,18 @@ func acpProbe(ctx context.Context, executable string, args []string, work string
 					for _, choice := range [][2]string{{"mode", definition.Mode}, {"model", definition.Model}} {
 						if offered, _ := session.Offers(choice[0]); choice[1] != "" && !slices.Contains(offered, choice[1]) {
 							missing = append(missing, choice[0])
+						}
+					}
+					if definition.ThinkingLevel != "" && !slices.Contains(missing, "model") {
+						// The model decides which levels exist, so select it as a task would.
+						if definition.Model != "" {
+							err = session.SetModel(ctx, definition.Model)
+							ok = err == nil
+						}
+						values, current := session.Offers("thought_level")
+						agent.ThinkingLevels, agent.ThinkingLevel = printables(values), printable(current)
+						if !slices.Contains(values, definition.ThinkingLevel) {
+							missing = append(missing, "thinking level")
 						}
 					}
 					unavailable = strings.Join(missing, " or ")

@@ -42,6 +42,7 @@ func TestACPAgent(t *testing.T) {
 	var pending json.RawMessage
 	authenticated := false
 	selected := "strong"
+	chosen := map[string]string{"model": "gemini-helium", "thought_level": "high", "mode": "default"}
 	permissionAnswered, cancelRequested := false, false
 	for scanner.Scan() {
 		var message struct {
@@ -133,6 +134,8 @@ func TestACPAgent(t *testing.T) {
 				reply(message.ID, map[string]any{"sessionId": native, "modes": map[string]any{"currentModeId": "read-only", "availableModes": []any{map[string]any{"id": "read-only", "name": "Read-only"}, map[string]any{"id": "write", "name": "Write"}}}})
 			} else if strings.HasPrefix(mode, "models") {
 				reply(message.ID, map[string]any{"sessionId": native, "configOptions": modelOptions("strong")})
+			} else if strings.HasPrefix(mode, "thinking") {
+				reply(message.ID, map[string]any{"sessionId": native, "configOptions": antigravityOptions(mode, chosen)})
 			} else {
 				reply(message.ID, map[string]any{"sessionId": native})
 			}
@@ -155,6 +158,13 @@ func TestACPAgent(t *testing.T) {
 				Value   string `json:"value"`
 			}
 			_ = json.Unmarshal(message.Params, &params)
+			if strings.HasPrefix(mode, "thinking") && params.Session == native && chosen[params.Config] != "" {
+				if mode != "thinking-ignored" {
+					chosen[params.Config] = params.Value
+				}
+				reply(message.ID, map[string]any{"configOptions": antigravityOptions(mode, chosen)})
+				continue
+			}
 			if params.Session != native || params.Config != "model-id" {
 				rpcError(message.ID, -32602, "wrong configuration target")
 				continue
@@ -300,6 +310,9 @@ func TestACPAgent(t *testing.T) {
 				if strings.HasPrefix(mode, "models") {
 					update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": "ran on " + selected}})
 				}
+				if strings.HasPrefix(mode, "thinking") {
+					update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": fmt.Sprintf("ran on %s, %s, %s", chosen["model"], chosen["thought_level"], chosen["mode"])}})
+				}
 				reply(pending, result)
 			}
 			pending = nil
@@ -317,7 +330,11 @@ func TestACPAgent(t *testing.T) {
 			if mode == "cancel-race" {
 				reason = "end_turn"
 			}
-			reply(pending, map[string]any{"stopReason": reason})
+			result := map[string]any{"stopReason": reason}
+			if usage := os.Getenv("ORCH_ACP_USAGE"); usage != "" {
+				result["usage"] = json.RawMessage(usage)
+			}
+			reply(pending, result)
 			pending = nil
 		case "":
 			if (mode == "permission" || mode == "permission-stop" || mode == "permission-cancel" || mode == "permission-unknown") && pending != nil {
@@ -360,6 +377,23 @@ func modelOptions(current string) []any {
 			map[string]any{"group": "g", "name": "Models", "options": []any{map[string]any{"value": "strong", "name": "Strong"}, map[string]any{"value": "cheap", "name": "Cheap"}}},
 		}},
 	}
+}
+
+// antigravityOptions has the shape that Antigravity CLI 1.6.2 sends. In the mode
+// "thinking-late" only the model gemini-4-hydrogen has thinking levels.
+func antigravityOptions(mode string, chosen map[string]string) []any {
+	option := func(id string, values ...string) any {
+		options := []any{}
+		for _, value := range values {
+			options = append(options, map[string]any{"value": value, "name": value})
+		}
+		return map[string]any{"id": id, "name": id, "category": id, "type": "select", "currentValue": chosen[id], "options": options}
+	}
+	options := []any{option("model", "gemini-helium", "gemini-4-hydrogen"), option("mode", "default", "accept-edits", "auto", "plan")}
+	if mode != "thinking-late" || chosen["model"] == "gemini-4-hydrogen" {
+		options = append(options, option("thought_level", "low", "medium", "high", "xhigh"))
+	}
+	return options
 }
 
 func TestACPDescendant(t *testing.T) {
