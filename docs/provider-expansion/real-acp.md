@@ -77,7 +77,8 @@ commands. Observed with codex-acp 2.18.0 and `gpt-6-luna`:
   saved, the only option to refuse was `cancel` (kind `reject_once`), which stops Codex's
   turn. The run with three agents ended the same way. Codex decides which options it
   offers, so other requests may differ.
-- **Not a concurrency bug:** the same thing happened in solo runs.
+- **Not a concurrency bug:** the same thing happened in solo runs. See also
+  [Three agents at once](#three-agents-at-once).
 - **Not an adapter bug:** Codex itself labelled the call `execute`. The adapter kept that
   label and answered with a valid refusal.
 - **Not a failed test:** the session fails, so the tests do not run. `runs.jsonl` shows
@@ -241,7 +242,8 @@ On Windows, Antigravity keeps its login in Windows Credential Manager, as
 | Tests fail, one retry passes them, and the result is accepted | Yes, 1.6.4, once | Yes |
 | Every attempt fails its tests | No | Yes |
 | Cancel during a command or an edit | No | No |
-| Server crash, large tasks, other agents at the same time, Linux | No | Partly |
+| Running beside Codex and Claude | Yes, 1.6.4, [two short runs](#three-agents-at-once) | Partly |
+| Server crash, large tasks, Linux | No | Partly |
 
 Two coding tasks without a retry, fixes of one and three lines, used about 26,000 and
 39,000 tokens, much of it cached input. It is not known whether `--disable-telemetry`
@@ -271,6 +273,73 @@ first attempt would really fail. The agent could learn the limit only from the t
 
 This is **one success on a small task with a clear failure message**. It does not show how
 reliable retries are in general, with vague failures or with larger tasks.
+
+## Three agents at once
+
+Run twice on 2026-12-25, on Windows: Antigravity 1.6.4 (Gemini Hydrogen, low thinking),
+claude-agent-acp 0.119.2 (Haiku) and codex-acp 2.18.0 (`gpt-6-luna`) through one server.
+Each agent had one small task in its own disposable repository, one attempt and
+`allow_edits`. Antigravity and Claude used `default` mode; only Codex's mode differed
+between the runs.
+
+**First run, Codex in `read-only`: two of three passed.**
+
+| | Antigravity | Claude | Codex |
+|---|---|---|---|
+| Agent outcome | `completed` | `completed` | `failed` |
+| Verification | `passed` | `passed` | `not_run` |
+| Permission | 1 edit approved | 1 edit approved | 1 command refused |
+| File changed | `clamp.go` | `vowels.go` | None |
+| Accepted | Yes | Yes | No |
+| Duration | 20 s | 14 s | 32 s |
+| Tokens | 39,212 | 145,998 | 15,958 |
+
+Codex tried to write its file with a PowerShell command. `allow_edits` refused it and Codex
+stopped its turn. This came from the mode and the permission policy, as in
+[solo runs](#codex-in-read-only-mode); no concurrency failure was observed.
+
+**Second run, Codex in `workspace-write`: all three passed.**
+
+| | Antigravity | Claude | Codex |
+|---|---|---|---|
+| Agent outcome | `completed` | `completed` | `completed` |
+| Verification | `passed` | `passed` | `passed` |
+| Permission | 1 edit approved | 1 edit approved | None requested |
+| File changed | `clamp.go` | `vowels.go` | `reverse.go` |
+| Accepted | Yes | Yes | Yes |
+| Duration | 18 s | 13 s | 30 s |
+| Tokens | 38,868 | 142,980 | 49,505 |
+
+Codex used its patch tool and did not ask. The tests passed again after each `accept`, and
+all three worktrees and branches were removed.
+
+| Both runs | First | Second |
+|---|---|---|
+| All three sessions created | 2.4 s | 2.1 s |
+| All three sessions running | 7.0–13.4 s | 8.0–12.2 s |
+| All three visibly producing output | about 1.6 s | about 0.6 s |
+| Events, all with the right session ID | 140 | 212 |
+| Events naming another task's files or functions | 0 | 0 |
+| Health checks passed; slowest | 175 of 175; 42 ms | 165 of 165; 31 ms |
+| Agent processes left | 0 | 0 |
+| Total tokens, much of it cached input | 201,168 | 231,353 |
+
+- One agent ending did not disturb the others.
+- Antigravity renewed its saved Google login when it started in the second run. In the
+  first run, the `doctor --probe` just before it had already done so.
+- The project repository was not changed and nothing was pushed. The adapter's code was
+  the same in both runs.
+
+Both runs show three agents working through one server, but only the second completed
+three tasks. They were **short runs of small tasks with little overlap**, and do not show
+that this is ready for production. Not tested with real agents:
+
+- Cancelling or crashing one agent while the others work
+- A server crash with several agents running
+- Several agents retrying at the same time
+- Several tasks on the same agent
+- Longer tasks with sustained overlap
+- Linux
 
 ## Limits
 
