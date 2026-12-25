@@ -1,443 +1,474 @@
-﻿# Agent Orchestrator
+# Agent Orchestrator
 
-Agent Orchestrator is a local Go service that starts and tracks coding-agent tasks. It keeps task and session state in SQLite, provides an HTTP API, and includes a command-line client and interactive terminal dashboard.
+Agent Orchestrator is a local-first, multi-agent coding orchestration system built in Go. It coordinates coding agents across isolated Git worktrees, manages their execution lifecycle, streams events, persists session state and verifies results.
 
-The orchestrator owns session coordination and lifecycle. Agent-specific execution lives behind provider adapters. Codex has a built-in adapter and can also use the opt-in generic ACP v1 adapter, which runs every other subprocess agent. Recognizing a provider name does not establish installation, authentication or live compatibility. This is a single-user local application.
+You give it a task and a test command. It starts an agent in a separate worktree, runs your tests on the result, sends failures back to the agent, and shows you the diff. Nothing reaches your branch until you accept it.
 
-## Guided onboarding
+**Status:** a single-user local tool under active development. It has been tested with real agents on small tasks. It is not production-ready.
 
-The local Codex MVP has passed a real coding task, exact file verification, SSE,
-Windows Job cleanup, SQLite persistence and same-database restart. See the
-[local release guide and acceptance evidence](docs/release.md) for packaging,
-checksums and the boundaries of this verification. Other providers and advanced
-multi-agent features remain separate milestones.
+[Features](#features) · [Architecture](#architecture) · [Multi-agent execution](#multi-agent-execution) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Memory](#memory-and-context) · [Security and limitations](#security-and-limitations) · [Roadmap](#roadmap) · [Development](#development-and-testing) · [Reference](#reference)
 
-To build checked local Windows/Linux release archives without changing PowerShell
-execution policy, run `go run ./cmd/package` from the repository root. Packages
-exclude user profiles, credentials, databases and workspaces, and include manifests
-and SHA-256 checksums. No release is published, staged or committed by that command.
+## Why it exists
 
-The implemented command flow is:
+Running several coding agents is not just a matter of launching several models. Each agent is a long-running process that starts child processes, edits files, fails in its own way and may ignore a request to stop.
+
+| Problem | How it is handled |
+| --- | --- |
+| An agent leaves child processes behind | Every agent runs under a supervisor that owns its process tree and checks that it is gone |
+| Agents overwrite each other's files | `run` gives each task its own Git worktree and branch |
+| Cancelling is a race | The request is saved before the agent is told to stop. The final status comes from how the execution ended, not from the request |
+| The server stops mid-task | Sessions are stored in SQLite. At startup, unfinished ones are reconciled and never silently restarted |
+| Output from several agents gets mixed up | Every event carries a session ID, and subscribers receive one session only |
+| "Done" does not mean "correct" | Your test command decides whether a run passed, not the agent |
+
+Principles behind the design:
+
+- **Local first.** The server, database and worktrees are on your computer, and the server listens on loopback by default. The agents themselves still call their own model providers.
+- **Provider neutral.** Agent-specific code stays in adapters. The core knows sessions, events and outcomes.
+- **Facts, not guesses.** Agent completion, process cleanup, test results and login state are recorded separately. Anything that cannot be confirmed is reported as unknown.
+
+The reasoning is recorded in the [architecture decisions](docs/decisions/README.md).
+
+## Features
+
+### Agent execution
+
+- **Built-in Codex adapter**, which runs `codex exec --json`. This is the default provider.
+- **Generic ACP v1 adapter** for agents that speak the [Agent Client Protocol](https://agentclientprotocol.com) over stdin and stdout.
+- **Provider abstraction.** Adapters declare what they support. For ACP agents, `doctor --probe` also lists the modes, models and thinking levels that the agent offers, without calling a model.
+
+| Agent | Connection | Tested with real models |
+| --- | --- | --- |
+| Codex | Built in | Yes, on Windows ([evidence](docs/codex-integration.md)) |
+| Codex | `codex-acp` 2.18.0 | Small tasks, on Windows |
+| Claude | `claude-agent-acp` 0.119.2 | Small tasks, on Windows |
+| Google Antigravity | CLI 1.6.2 and 1.6.4, over ACP | A few small tasks, on Windows; experimental |
+| OpenCode, Hermes, OpenClaw and others | ACP | **Not tested.** Being listed or configurable does not mean that an agent works |
+
+Setup, versions and results are in [Using a real ACP agent](docs/provider-expansion/real-acp.md).
+
+### Execution isolation
+
+- A separate worktree and `agent/<task-id>` branch for each `run`.
+- Up to 32 sessions at once by default. Further tasks get HTTP `429`.
+- Process trees contained by a Job Object on Windows and a process group on Unix.
+- An optional workspace setting that limits where tasks may start.
+
+### Reliability
+
+- Session state, outcomes and token usage stored in SQLite.
+- A database lease and file lock, so only one server uses a database.
+- Startup recovery and cleanup of agents left by a crashed server ([details](docs/recovery.md)).
+- Cancellation that separates "requested" from "confirmed".
+- Live events over Server-Sent Events (SSE).
+- Test verification with retries and an optional token budget.
+
+### Developer experience
+
+- A CLI, and a terminal dashboard for tasks, live sessions, providers and diagnostics ([guide](docs/interactive-tui.md)).
+- `setup`, a guided wizard. It installs no agents and stores no credentials.
+- `doctor`, which checks the server, database, workspace and each provider.
+- Read-only inspection of workspace files in the dashboard.
+
+### Memory
+
+- Persistent memories in SQLite, shared by all providers, with scopes, types and text search. See [Memory and context](#memory-and-context).
+
+## Architecture
 
 ```mermaid
 flowchart TD
-    A[Clone Repository] --> B[Build]
-    B --> C[Interactive Setup]
-    C --> D[Choose and Configure Provider]
-    D --> E[Verify Provider Authentication]
-    E --> F[Start Orchestrator Server]
-    F --> G[Run Doctor]
-    G --> H[Launch TUI]
-    H --> I[Create Task]
-    I --> J[Monitor Agent]
-    J --> K[Inspect Status, Events and Workspace Result]
+    User([User]) --> CLI["CLI and terminal dashboard"]
+    CLI -->|HTTP| API["HTTP API"]
+
+    subgraph Server["Orchestrator server"]
+        API --> Coord["Coordinator"]
+        Coord --> Mem["Memory manager"]
+        Coord --> SM["Session manager"]
+        SM --> Reg["Provider registry"]
+        Reg --> Codex["Codex adapter"]
+        Reg --> ACP["ACP adapter"]
+        Codex --> Sup["Process supervisor"]
+        ACP --> Sup
+        Codex -->|events| Broker["Event broker"]
+        ACP -->|events| Broker
+        Broker --> API
+        Rec["Recovery service, at startup"] --> Reg
+        Rec -->|events| Broker
+    end
+
+    SM --> DB[("SQLite")]
+    Mem --> DB
+    Rec --> DB
+    Sup --> Proc["Agent process tree"]
+    API -.->|SSE| CLI
+    CLI -->|"run, accept"| WT["Git worktrees and test command"]
+    Proc -->|edits files| WT
 ```
 
-After cloning, run these commands in the repository directory:
+**The CLI, not the server, creates worktrees, runs your tests and merges results.** The server only runs agents in the directory it is given, and does not know whether tests passed.
+
+| Component | Package | Responsibility |
+| --- | --- | --- |
+| CLI and dashboard | `internal/cli` | Clients of the HTTP API. `run` and `accept` also manage Git and tests |
+| HTTP API | `internal/api` | Checks requests, starts tasks and serves SSE |
+| Coordinator | `internal/orchestrator` | Validates the task, adds matching memories and hands it to the session manager. Its planner makes no model calls and always returns one step: the task as given |
+| Session manager | `internal/session` | Owns the session lifecycle, cancellation and final outcome |
+| Provider registry | `internal/providers` | Maps a provider name to its adapter |
+| Adapters | `internal/providers/codex`, `internal/providers/acp` | Translate between an agent's protocol and the common interface |
+| Process supervisor | `internal/process` | Starts, stops and cleans up process trees |
+| Event broker | `internal/events` | Delivers live events to the subscribers of one session |
+| Recovery service | `internal/recovery` | Reconciles unfinished sessions before the server accepts requests |
+| Memory manager | `internal/memory` | Validates, ranks and formats memories |
+| Storage | `internal/storage/sqlite` | Stores sessions, memories and the server lease |
+
+`internal/app` creates these components and connects them.
+
+## Multi-agent execution
+
+One server can run many tasks at once, with the same or different agents. Start each `run` in its own terminal. There is no scheduler that divides one goal between agents: every task is independent, and you choose its agent.
+
+- **Isolation.** `run` creates a worktree from your last commit, in your user cache directory. Agents share the repository's Git history but not their working files. `task create` and the dashboard's New Task screen do **not** create a worktree; the agent works in the directory you name.
+- **Tracking.** Each attempt is one session with its own ID, status, token usage and process tree. Operations on one session are serialized without blocking the others.
+- **Events.** An adapter stamps each event with its session ID, and the broker delivers it only to that session's subscribers. A subscriber that falls too far behind is disconnected, so it cannot slow the others down.
+- **Cancellation and cleanup.** Cancelling affects one session. The agent is asked or made to stop, depending on the adapter, and its process tree is terminated and checked. On Windows the Job Object must report no active processes. On Unix, a child that leaves its process group is outside that check.
+- **Verification.** Your test command runs only if the agent completed and changed something. If it fails, the shortened output goes back to the agent, up to `--attempts`. Built-in Codex continues its conversation. ACP agents start a new one, with the task, the test output and the code so far.
+
+### Evidence: three real agents at once
+
+On 2026-12-25, Antigravity 1.6.4, Claude (`claude-agent-acp` 0.119.2) and Codex (`codex-acp` 2.18.0) ran at the same time through one server on Windows. Each had one small task in its own disposable repository.
+
+| Measured | Result |
+| --- | --- |
+| Agents completed, tests passed, changes accepted | 3 of 3 |
+| All three sessions created | Within 2.1 s |
+| All three sessions running | From 8.0 s to 12.2 s |
+| All three visibly producing output | About 0.6 s of that time |
+| Events with the correct session ID | 212 of 212 |
+| Events that mention another task's files or functions | 0 |
+| Health checks passed | 165 of 165; slowest 31 ms |
+| Agent processes left afterwards | 0 |
+| Tokens reported, much of it cached input | 231,353 |
+
+This is one successful run of small tasks with little overlap. It shows that the mechanism works, not that it scales or is ready for production. In an earlier run only two of three passed: Codex, in `read-only` mode, tried to edit through a shell command, and the permission policy refused it. [Both runs are documented in full](docs/provider-expansion/real-acp.md#three-agents-at-once).
+
+## Quick start
+
+### Prerequisites
+
+- Go 1.26 or newer, to build.
+- Git, for `run` and `accept`.
+- An installed agent that is already signed in. For the default, install the [Codex CLI](https://developers.openai.com/codex/cli/) and check it with `codex login status`.
+
+### Build and set up
+
+Windows PowerShell:
 
 ```powershell
+git clone https://github.com/Imkumar80/agent-orchestrator-.git
+cd agent-orchestrator-
 go build -o agent-orchestrator.exe ./cmd/orchestrator
-.\agent-orchestrator.exe setup
-.\agent-orchestrator.exe start
+./agent-orchestrator setup
+./agent-orchestrator start
 ```
 
-On Linux use `go build -o agent-orchestrator ./cmd/orchestrator`, then
-`./agent-orchestrator setup` and `./agent-orchestrator start`.
+Linux:
 
-Setup detects the platform/dependencies, selects an existing workspace, loopback
-host/port, database and one or more provider executables. It guides provider-owned
-login and runs non-model authentication/session checks. Confirm before saving.
-Unavailable providers can be retained as disabled drafts; rerun setup to resume.
-No agent is installed and no credentials are requested or stored by the wizard.
+```bash
+git clone https://github.com/Imkumar80/agent-orchestrator-.git
+cd agent-orchestrator-
+go build -o agent-orchestrator ./cmd/orchestrator
+./agent-orchestrator setup
+./agent-orchestrator start
+```
 
-`start` starts the existing server, waits for its HTTP diagnostics, runs non-model
-doctor probes, then launches the TUI. A matching already-running daemon is reused;
-a conflicting daemon or port is rejected. Quit shuts down a server owned by this
-command, including normal session cleanup. An independently running daemon remains
-running. `start --no-tui` hosts the daemon in the foreground without opening a TUI.
+`setup` asks for a workspace, address, database and providers, and saves a profile after you confirm. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
 
-Profiles default to the OS user configuration directory under
-`agent-orchestrator/config.json`. Use `--config PATH` before the command or
-`ORCHESTRATOR_CONFIG` for another profile. Environment settings override profiles;
-the original environment-only `serve` and separate `tui` workflow still works.
+To run only the server, use `./agent-orchestrator serve`, then open the dashboard from another terminal with `./agent-orchestrator tui`. This also works without `setup`, using defaults and [environment variables](#configuration).
+
+To use Claude, Antigravity or Codex over ACP, follow [Using a real ACP agent](docs/provider-expansion/real-acp.md).
+
+### Check the setup
 
 ```powershell
-.\agent-orchestrator.exe --config C:\path\config.json doctor --probe
-.\agent-orchestrator.exe --config C:\path\config.json provider list
+./agent-orchestrator doctor
+./agent-orchestrator provider list
 ```
 
-Doctor reports server, database, configuration, workspace, daemon and provider
-facts. HTTP health or ACP initialization never implies authenticated model access.
-An authenticated/initialized provider can accept an explicitly submitted task;
-its model readiness remains unverified until tested. Unauthenticated/unknown
-providers are not selectable in the New Task screen without successful explicit
-execution evidence. Doctor exits nonzero while full system readiness is unverified.
-This does not prevent the dashboard from opening to show actionable diagnostics.
+`doctor` calls no model. It exits with an error until a workspace is set and a model test has passed for every enabled provider, so `model=unverified` is normal and does not stop you from running tasks. The optional test, `doctor --test-model codex --confirm-cost`, **uses tokens**.
 
-**Optional real model test:** this submits a real task and may incur provider
-charges. It is never run by setup, `start`, ordinary doctor or the TUI automatically.
-Run it only after deciding to approve that usage:
+### Run a task and test the result
+
+With the server running, open a terminal in the Git repository that you want changed. Use the full path of the binary there, or put it on `PATH`. **This uses your agent's tokens.**
 
 ```powershell
-.\agent-orchestrator.exe doctor --test-model codex --confirm-cost --workdir C:\path\workspace
+agent-orchestrator run --description "Fix the login bug" -- go test ./...
 ```
 
-Readiness evidence is scoped to this daemon and deployment, not a permanent model
-entitlement. The test checks a completed provider task; it is not an exhaustive
-model/tool certification. Claude and Codex have completed real tasks through ACP, and
-Google Antigravity a few small ones (experimental), with the versions and limits in [real-acp.md](docs/provider-expansion/real-acp.md).
-OpenCode/Hermes live compatibility is not claimed.
+Everything after `--` is your test command. `run` prints the diff, `PASSED` or `NOT PASSED`, and the tokens used. Your own checkout is not changed. Commit your work first, because the agent starts from the last commit.
 
-The TUI includes Dashboard, New Task, Sessions/live events and cancellation,
-Providers, Doctor, Settings, Workspace Results and Help. In Providers/Doctor, `p`
-runs non-model probes. Workspace Results uses bounded read-only inspection of the
-configured root; verify the task's actual workdir before interpreting a file as its
-result. Settings/provider edits use the resumable setup wizard and a server restart.
-`PgUp`/`PgDown` scroll operational screens. See [productization details and evidence](docs/productization.md).
+Read the diff, then merge it with the task ID that `run` printed:
 
-### Architecture and relationships (implemented)
-
-```mermaid
-flowchart LR
-    CLI[CLI and TUI] --> HTTP[HTTP API and SSE]
-    HTTP --> Coord[Coordinator and Planner]
-    Coord --> Manager[Session Manager]
-    Manager --> Registry[Provider Registry]
-    Registry --> Codex[Codex Adapter]
-    Registry --> ACP[Generic ACP Adapter]
-    ACP --> Protocol[ACP v1 Client]
-    Protocol --> Supervisor[Shared Process Supervisor]
-    Codex --> Supervisor
-    Supervisor --> OS[Owned Agent Process Tree]
-    Manager --> DB[(SQLite)]
-    ACP --> Broker[Event Broker]
-    Codex --> Broker
-    Broker --> HTTP
+```powershell
+agent-orchestrator accept TASK_ID
 ```
 
-```mermaid
-classDiagram
-    class Profile
-    class Config
-    class Runner
-    class Application
-    class DiagnosticsService
-    class AgentProvider
-    class ProcessSupervisor
-    Profile --> Config : defaults
-    Runner --> Application : owns start context
-    Application --> DiagnosticsService : injects into HTTP
-    Application --> AgentProvider : constructs through registry
-    AgentProvider --> ProcessSupervisor : process ownership
-    Runner --> DiagnosticsService : HTTP for running daemon
+`accept` commits the agent's work, merges it into your current branch, and removes the worktree and its branch. It never pushes. It refuses runs that did not pass unless you add `--force`, and stops if you have uncommitted changes to tracked files, if the worktree has unstaged edits, or if the merge conflicts.
+
+**The test command is not sandboxed.** It runs the agent's code with your permissions. A pass means only that the command succeeded, so read the diff, especially changes to tests.
+
+See [`run` options](#run-options) and the [run log](#run-log).
+
+### Work with sessions
+
+```powershell
+agent-orchestrator task create --description "Explain this repository" --provider codex --workdir .
+agent-orchestrator session list
+agent-orchestrator session get SESSION_ID
+agent-orchestrator session logs SESSION_ID
+agent-orchestrator session cancel SESSION_ID
 ```
 
-### First-run setup and authentication (implemented; provider checks can be unknown)
+`task create` starts an agent directly in `--workdir`, without a worktree or tests. `session logs` shows live events only; use `session get` for the saved state.
 
-```mermaid
-sequenceDiagram
-    actor User
-    participant Setup
-    participant Profile
-    participant SQLite
-    User->>Setup: setup
-    Setup->>User: Platform, workspace, daemon and provider questions
-    Setup->>User: Provider-owned login instructions
-    User->>Setup: Continue or retain disabled draft
-    Setup->>User: Confirm save
-    User->>Setup: yes
-    Setup->>Profile: Atomic private profile save
-    Setup->>SQLite: Initialize or verify existing schema
-    Setup-->>User: Run start; rerun setup to resume
-```
+## How it works
 
-```mermaid
-sequenceDiagram
-    actor User
-    participant SetupDoctor as Setup or Doctor
-    participant ProviderCLI
-    participant ACPAgent
-    User->>ProviderCLI: Explicit interactive login outside daemon
-    SetupDoctor->>ProviderCLI: Supported non-model status check
-    ProviderCLI-->>SetupDoctor: Authenticated, required, error or unknown
-    opt ACP provider probe
-        SetupDoctor->>ACPAgent: Owned process, initialize v1 and session/new
-        ACPAgent-->>SetupDoctor: Session initialized or error
-        SetupDoctor->>ACPAgent: Stop and observe independent cleanup
-    end
-    SetupDoctor-->>User: Model readiness remains unverified
-    opt Explicit cost-approved model test
-        User->>SetupDoctor: doctor --test-model NAME --confirm-cost
-        SetupDoctor-->>User: Canonical task result and readiness evidence
-    end
-```
+1. **Submit.** The CLI, dashboard or an HTTP client sends the task. `run` first creates the worktree.
+2. **Validate.** The API checks the request, and that the directory is allowed when a workspace is set. Repeating a request with the same task ID returns the existing session.
+3. **Prepare.** The coordinator adds matching memories as untrusted reference text.
+4. **Create the session.** The session manager stores it as `pending`, then `starting`.
+5. **Start the agent.** The registry returns the adapter, which starts the process. Once the agent confirms that it started, the session is `running` and the API answers `202`.
+6. **Stream.** The adapter publishes events, and the broker passes them to SSE clients.
+7. **Record the outcome.** When the execution ends, the session manager stores the final status and any reported token usage. SQLite holds the authoritative state; events are only a live view.
+8. **Verify.** For `run`, the CLI then runs your tests and retries or finishes.
 
-### Server startup and doctor (implemented)
-
-```mermaid
-sequenceDiagram
-    participant Start
-    participant App
-    participant SQLite
-    participant HTTP
-    participant TUI
-    Start->>HTTP: Check deployment identity at configured endpoint
-    alt Matching daemon exists
-        HTTP-->>Start: Reuse without taking ownership
-    else No daemon; port available
-        Start->>App: Existing composition with owned context
-        App->>SQLite: Open, migrate, acquire lease and recover
-        App->>HTTP: Serve after recovery
-        Start->>HTTP: Confirm health and deployment identity
-    end
-    Start->>HTTP: Doctor non-model probes
-    HTTP-->>Start: Independent server and provider facts
-    Start->>TUI: Open HTTP client dashboard
-```
-
-### Task execution and cancellation (implemented; live agent access required)
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant TUI
-    participant HTTP
-    participant Coordinator
-    participant Manager
-    participant Provider
-    participant SQLite
-    User->>TUI: Description, provider and workspace
-    TUI->>HTTP: Read provider readiness; submit task
-    HTTP->>Coordinator: Execute task
-    Coordinator->>Manager: Create and start canonical session
-    Manager->>Provider: Start with canonical ID
-    Provider-->>Manager: Distinct native session reference
-    Manager->>SQLite: Persist lifecycle facts
-    Provider-->>HTTP: Provider-neutral events through broker
-    HTTP-->>TUI: Live-only SSE
-    Provider-->>Manager: Execution waiter outcome
-    Manager->>SQLite: Persist authoritative terminal state
-    TUI->>HTTP: Inspect status and bounded workspace output
-```
+If the server stops during a task, the next start marks the session `interrupted`. The recovery code can resume a session if its adapter supports that, but neither current adapter does.
 
 ```mermaid
 stateDiagram-v2
     [*] --> pending
     pending --> starting
     starting --> running
-    starting --> failed : startup failure
-    running --> completed : successful execution
-    running --> failed : unexpected failure
-    starting --> cancelling : persist cancellation intent
-    running --> cancelling : persist cancellation intent
-    cancelling --> completed : successful completion wins race
-    cancelling --> interrupted : required interruption evidence
-    cancelling --> failed : unconfirmed stop or execution failure
+    starting --> failed
+    starting --> cancelling
+    running --> completed
+    running --> failed
+    running --> cancelling
+    cancelling --> interrupted : stop confirmed
+    cancelling --> completed : finished first
+    cancelling --> failed
     completed --> [*]
     failed --> [*]
     interrupted --> [*]
 ```
 
-OS root exit, protocol completion, cancellation acknowledgment and tree cleanup
-are separate facts. The existing manager remains authoritative. Diagram edges
-summarize the common execution path; see the recovery guide for recovery statuses
-and shutdown distinctions. Planned, unimplemented additions include in-TUI config
-editing, interactive tool-permission approval, durable event replay and certified
-live integration for every catalogued ACP provider.
+The diagram shows the common paths. Recovery can also move any unfinished session to `interrupted`.
 
-## Run it locally
+Terms that are easy to confuse:
 
-### 1. Install prerequisites
-
-- Go 1.26 or newer (the required version is declared in [`go.mod`](go.mod)).
-- Codex CLI installed and signed in on the same machine that will run the server. Check with `codex login status`.
-
-### 2. Start the server
-
-Open PowerShell in the repository folder and run:
-
-```powershell
-go run ./cmd/server
-```
-
-The server listens on `127.0.0.1:8080` by default and creates its SQLite database at `./data/orchestrator.db`.
-
-### 3. Send your first task
-
-Open a second PowerShell window in the repository folder:
-
-```powershell
-go run ./cmd/orchestrator doctor
-go run ./cmd/orchestrator task create `
-  --description "Read the project files and explain what this repository does" `
-  --provider codex `
-  --workdir .
-```
-
-The command prints a session ID when the task is accepted. Acceptance means the agent started; it does not mean the task has finished. Use the session ID to check progress or follow live events:
-
-```powershell
-go run ./cmd/orchestrator session get SESSION_ID
-go run ./cmd/orchestrator session logs SESSION_ID
-go run ./cmd/orchestrator session list
-```
-
-Stop a running task with:
-
-```powershell
-go run ./cmd/orchestrator session cancel SESSION_ID
-```
-
-Press `Ctrl+C` to stop following a log stream. Press `Ctrl+C` in the server window to stop the server.
-
-### Run a task and test the result
-
-With the server running, `run` gives the agent its own git worktree and branch,
-then runs your test command there:
-
-```powershell
-go run ./cmd/orchestrator run --description "Fix the login bug" -- go test ./...
-```
-
-If the tests fail, the agent gets the shortened test output and tries again, up to
-three attempts. Optional flags, placed before `--`:
-
-| Flag | Meaning |
+| Term | Meaning |
 | --- | --- |
-| `--attempts N` | Maximum attempts (default 3; 1 turns retries off). |
-| `--model NAME` | Model for the task. |
-| `--strong-model NAME` | Model for the last attempt. |
-| `--context` | Search the committed code for files and code names in the task, and give the agent up to about 2,500 tokens of matches. Works best when the task names a function or type; large files are not added whole. Uses no model. Off by default and still experimental. |
-| `--budget TOKENS` | Stop the agent once this many tokens are used, cached input included. Usage is known only after each model call, so the total can go over by a call or two. The unfinished work is kept but not tested. Agents that report tokens only at the end, currently all ACP agents, are checked between attempts instead, with a warning. |
+| Task and session | A task is what you asked for. A session is one execution of it. Each retry in `run` is a new task ID with a new session |
+| Session ID and native reference | The session ID (`ses_…`) belongs to the orchestrator and never changes. The native reference is the agent's own conversation ID, stored next to it |
+| Completed and passed | `completed` means that the agent finished. Whether the tests passed is recorded only in the [run log](#run-log) |
+| Cancellation requested and confirmed | `cancelling` means that the request is saved. `interrupted` means that the execution was confirmed stopped or, after a restart, could not be confirmed as still running |
 
-Codex runs in a sandbox that cannot write to your Go build cache, so it gets its own,
-shared by all runs, in `agent-orchestrator/agent-cache` under your user cache directory.
-It is safe to delete when no agent is running.
+## Project structure
 
-An attempt that does not pass is reported before the next one starts, for example
-`Attempt 1: NOT PASSED — tests failed: exit status 1`. The final `Result` line is about
-the whole run.
+```text
+cmd/
+  orchestrator/       CLI, dashboard and server in one binary
+  server/             Server only, configured by environment variables
+  package/            Builds local release archives with checksums
+configs/              Example ACP agent definitions
+docs/                 Guides, test evidence and architecture decisions
+internal/
+  acp/                ACP v1 client: JSON-RPC, transport and sessions
+  api/                HTTP handlers, SSE and access checks
+  app/                Creates and connects the server's components
+  cli/                Commands, including run and accept
+    client/           HTTP client
+    tui/              Terminal dashboard
+  codecontext/        Code search for run --context
+  config/             Environment settings and the setup profile
+  domain/             Task, session, event and memory types
+  events/             In-memory event broker
+  memory/             Memory validation, ranking and formatting
+  orchestrator/       Coordinator and single-step planner
+  ports/              Interfaces between the core and its adapters
+  process/            Process supervision for Windows and Unix
+  providers/          Registry and environment filtering
+    acp/              Generic ACP adapter and permission policy
+    codex/            Built-in Codex adapter
+    readiness/        Provider checks behind doctor
+  recovery/           Startup reconciliation
+  session/            Session lifecycle
+  storage/sqlite/     Repositories, lease and file lock
+  workspace/          Directory limits and read-only inspection
+migrations/           Embedded SQLite migrations
+```
 
-Each run adds one line to `agent-orchestrator/runs.jsonl` under your user cache
-directory: the task text, whether `--context` was on, its estimated size, the tokens used
-and the result. It stays on your computer, so you can compare runs with and without it.
-`attempts` is the number of attempts, and `attempt_results` describes each one:
+[`SKILL.md`](SKILL.md) is the architecture specification. It also describes goals that are not implemented.
+
+## Memory and context
+
+Three separate things can add text to a task:
+
+| | What it does | Default |
+| --- | --- | --- |
+| **Persistent memory** | Stores records in SQLite until you archive or delete them. Scope: `global`, `task` or `session`. Type: `working` (must expire), `episodic` or `semantic` | You create the records |
+| **Memory retrieval** | Finds global and same-task memories that share words with the task, and sends up to 4,000 bytes marked as untrusted reference data | On |
+| **Code search**, `run --context` | Searches committed code for names and files mentioned in the task, and sends up to about 2,500 tokens of matches with the first attempt | Off; experimental |
+
+```powershell
+agent-orchestrator memory create --content "The service uses SQLite" --tags storage
+agent-orchestrator memory search --query "SQLite storage"
+```
+
+Current limits:
+
+- Both searches match words. There are no embeddings, synonyms or vector database.
+- Nothing is learned automatically. Agents do not write memories.
+- There are no user or project scopes.
+- `--context` has no filter for secrets. If a committed file contains one and matches the task, it can be sent to the agent. No general token saving has been shown.
+
+The [memory guide](docs/memory.md) covers scoring and the API.
+
+## Security and limitations
+
+### Security
+
+- **Single user, local.** The server listens on loopback and refuses other addresses unless an API token is set. The token is all-or-nothing: there are no users, roles or TLS. For remote access, use an SSH tunnel.
+- **Other local programs** can use the API unless you set a token. Requests from other web sites are refused.
+- **The workspace is not a sandbox.** It limits where a task starts, not what the agent can then read or change. A worktree separates files but does not confine the agent. Codex is started with its own sandbox setting; other agents may have none.
+- **Permissions are policies, not prompts.** ACP requests are answered by `deny` (the default) or `allow_edits`, which approves file edits inside the task's directory and refuses commands. A policy sees only what an agent chooses to ask, so always set the agent's `mode`.
+- **Secrets.** Agents do not receive `ORCHESTRATOR_*` variables, or variables whose names look like secrets, except those of their own login. They can still read any file that your user can read.
+- **Agent logins** stay with the agent. Antigravity may renew its saved Google login whenever it starts, and no policy here can prevent that.
+
+### Limitations
+
+- **Real-agent evidence is small.** All ACP tests with real models were small tasks on Windows. Linux is covered by automated tests with fake agents.
+- **ACP agents differ** in modes, permission requests, cancellation and token reports. Each agent and version needs its own test.
+- **Events are live only.** They are not stored or replayed after a disconnect or restart.
+- **Recovery does not resume work.** Interrupted tasks must be started again.
+- **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report it at the end of a turn, so `--budget` is checked only between attempts, and a cancelled turn may report nothing.
+- **`/health`** shows only that the server is alive, not that a provider is ready.
+- **Experimental:** Antigravity and `run --context`.
+
+## Roadmap
+
+**Working today:** built-in Codex and the generic ACP adapter, isolated worktrees with tests, retries and `accept`, SQLite persistence and startup recovery, SSE, the CLI and dashboard, persistent memory, and automated tests on Windows and Linux.
+
+**Planned, not implemented:**
+
+- Better context retrieval and context optimization
+- More robust memory and project-level knowledge
+- Multi-agent planning and scheduling
+- Live codebase visualization
+- More tested provider integrations
+- Broader concurrency and failure testing, including crashes and cancellation with several real agents
+
+## Development and testing
+
+Requires Go 1.26 or newer, as declared in [`go.mod`](go.mod). GitHub Actions (`.github/workflows/test.yml`) runs these commands on every push and pull request:
+
+```bash
+go vet ./...
+go test -count=1 ./...         # Windows
+go test -race -count=1 ./...   # Linux; the race detector needs cgo
+```
+
+No other linter is configured.
+
+- **Automated tests** start fake agent processes to exercise the real server, adapters, process cleanup and database. They need no login and call no model.
+- **Real-agent tests are manual and use tokens.** `TestRealACPAgent` is skipped unless `ORCH_REAL_ACP` is set ([instructions](docs/provider-expansion/real-acp.md#repeat-the-real-test)). Built-in Codex has its own [procedure](docs/codex-integration.md).
+- **Release archives** are built locally with `go run ./cmd/package`, which publishes nothing ([guide](docs/release.md)).
+
+To contribute:
+
+1. Read [`AGENTS.md`](AGENTS.md) and the [architecture decisions](docs/decisions/README.md).
+2. Keep each change small, and add tests that fail without it.
+3. Run the commands above, then open a pull request.
+4. For a significant design choice, add a decision record. Do not describe an agent as supported without evidence from a real run.
+
+## Reference
+
+### `run` options
+
+Put options before `--`.
+
+| Option | Meaning |
+| --- | --- |
+| `--description TEXT` | The task. Required |
+| `--provider NAME` | Agent to use (default `codex`) |
+| `--repo DIR` | Git repository (default: the current directory) |
+| `--attempts N` | Maximum attempts (default 3; 1 turns retries off) |
+| `--model NAME` | Model for the task |
+| `--strong-model NAME` | Model for the last attempt, when there is more than one |
+| `--budget TOKENS` | Stop once this many tokens are used, including cached input. Usage is known only after a model call, so the total can go over. Unfinished work is kept but not tested |
+| `--context` | Add matching code to the first attempt. Works best when the task names a function or type |
+
+Built-in Codex gets its own Go build cache, in `agent-orchestrator/agent-cache` under your user cache directory, because its sandbox cannot write to yours. You can delete it when no agent is running.
+
+### Run log
+
+Each run adds one line to `agent-orchestrator/runs.jsonl` in your user cache directory, with the task text, tokens and result. It stays on your computer. `attempts` is the number of attempts, and `attempt_results` describes each one:
 
 | Field | Meaning |
 | --- | --- |
 | `attempt` | 1 for the first attempt |
-| `task_id` | The run's own ID for the first attempt. Each retry has another ID; `accept` takes only the run's. |
+| `task_id` | The run's own ID for the first attempt. Each retry has another; `accept` takes only the run's |
 | `session_id` | For `session get`; `null` when no session is known |
-| `agent_outcome` | How the agent ended: `completed`, `failed`, `interrupted`, `not_started`, or `unknown` when that could not be confirmed. `completed` does not mean that the tests passed. |
-| `verification` | What your test command said: `passed`, `failed` or `not_run` |
-| `usage` | Tokens of this attempt, cached input included in `input_tokens`; `null` when no final count was reported |
-| `reason` | Why the attempt did not pass, without the test output. Missing when it passed. |
+| `agent_outcome` | `completed`, `failed`, `interrupted`, `not_started`, or `unknown` when it could not be confirmed |
+| `verification` | Result of your test command: `passed`, `failed` or `not_run` |
+| `usage` | Tokens of this attempt, with cached input included in `input_tokens`; `null` when not reported |
+| `reason` | Why the attempt did not pass, without the test output. Missing when it passed |
 
-Lines written by older versions have no `attempt_results`, and `accept` still reads them.
+Older lines have no `attempt_results`, and `accept` still reads them.
 
-**The test command is not sandboxed.** It runs the agent's code with your own
-permissions, so use `run` only where you would run that code yourself.
+### Configuration
 
-It prints the diff, PASSED or NOT PASSED, and the tokens used, and exits with an
-error unless the tests pass. Your checkout is not changed and nothing is committed
-or merged. The agent starts from the last commit, so commit your work first. A
-warning lists changed files that look like tests, but check the diff yourself; a pass
-only means the command succeeded.
-
-### Keep a result
-
-After reading the diff, merge a run into your current branch with the task ID it printed:
-
-```powershell
-go run ./cmd/orchestrator accept TASK_ID
-```
-
-This commits the agent's work, merges it, and removes the run's worktree and branch. It
-never pushes. It stops without merging if the run did not pass (`--force` overrides
-this), you have uncommitted changes, the worktree was edited after the run, or the merge
-conflicts. The server does not need to be running.
-
-### Optional: open the interactive dashboard
-
-With the server running, start the terminal UI from another window:
-
-```powershell
-go run ./cmd/orchestrator tui
-```
-
-### Optional: build command-line binaries
-
-```powershell
-go build -o agent-orchestrator.exe ./cmd/orchestrator
-go build -o orchestrator-server.exe ./cmd/server
-```
-
-Run `./agent-orchestrator.exe --help` to see commands. The CLI is an HTTP client: the server must be running before you use task, session, provider, or memory commands. The `serve` command starts the server.
-
-## Configuration
-
-The server reads environment variables; it does not automatically load a `.env` file. Defaults work for a basic local run. To use a separate database or change the listen address, set these in PowerShell before starting the server:
-
-```powershell
-$env:ORCHESTRATOR_HTTP_ADDR = '127.0.0.1:8080'
-$env:ORCHESTRATOR_SQLITE_PATH = Join-Path $env:TEMP 'agent-orchestrator.db'
-$env:ORCHESTRATOR_ENABLED_PROVIDERS = 'codex'
-go run ./cmd/server
-```
+Environment variables override the `setup` profile. The server does not load `.env` files.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Server listen address. |
-| `ORCHESTRATOR_API_TOKEN` | Empty | Token of at least 32 characters. When set, every request except `/health` must carry it; the CLI reads the same variable. Required to listen on a non-loopback address. |
-| `ORCHESTRATOR_WORKSPACE` | Empty | Tasks may only use directories inside this one, or `run` worktrees. When empty, tasks may use any directory and the server logs a warning. |
-| `ORCHESTRATOR_MAX_ACTIVE_TASKS` | `32` | How many agents may run at once. Further tasks get `429`. |
-| `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message or output line, 64 KiB to 64 MiB. A longer one fails the task. |
-| `ORCHESTRATOR_AGENT_ENV` | Empty | Comma-separated names of secret-looking variables that agents may see. |
-| `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | SQLite database path. |
-| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated providers to enable. Entries other than `codex` can have any name and need an ACP definition. Codex uses its built-in adapter unless an ACP definition named `codex` is configured (see `configs/codex-acp.example.json` and [ACP runtime configuration](docs/provider-expansion/acp-runtime-configuration.md)). |
-| `CODEX_EXECUTABLE` | Found on `PATH` | Optional path to the Codex executable. |
-| `CODEX_MODEL` | Codex CLI setting | Optional model for the built-in Codex adapter. |
-| `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Grace period for server shutdown and session cleanup. |
-| `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server URL used by the CLI. |
-| `ORCHESTRATOR_MEMORY_ENABLED` | `true` | Whether retrieved memories are added to new task context. |
-| `ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES` | `4000` | Maximum retrieved context size passed to a provider. |
+| `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Listen address |
+| `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server that the CLI uses; `--server URL` overrides it |
+| `ORCHESTRATOR_API_TOKEN` | Empty | At least 32 characters. When set, every request except `/health` needs it. Required for a non-loopback address |
+| `ORCHESTRATOR_WORKSPACE` | Empty | Tasks may start only inside this directory or in `run` worktrees. Empty allows any directory |
+| `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | Database path. Keep it on a local disk |
+| `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated agent names. Names other than `codex` need an ACP definition |
+| `ORCHESTRATOR_ACP_CONFIG` | Empty | [ACP agent definitions](docs/provider-expansion/acp-runtime-configuration.md) as JSON. A definition named `codex` replaces the built-in adapter |
+| `ORCHESTRATOR_AGENT_ENV` | Empty | Secret-looking variables that agents may see, by name |
+| `ORCHESTRATOR_MAX_ACTIVE_TASKS` | `32` | Sessions that may run at once |
+| `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message, from 64 KiB to 64 MiB. A longer one fails the task |
+| `ORCHESTRATOR_SHUTDOWN_TIMEOUT` | `15s` | Time allowed for shutdown and session cleanup |
+| `ORCHESTRATOR_MEMORY_ENABLED` | `true` | Add matching memories to tasks |
+| `ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES` | `4000` | Most memory text added to a task |
+| `ORCHESTRATOR_CONFIG` | User configuration directory | Setup profile path; `--config PATH` overrides it |
+| `CODEX_EXECUTABLE` | Found on `PATH` | Codex executable |
+| `CODEX_MODEL` | Codex's own setting | Model for the built-in adapter |
 
-## Security defaults
-
-- The server listens on loopback only and refuses other addresses without an API token.
-- Requests whose `Host` is not this server, or that come from another web site, are refused. This stops web pages from using the API through your browser. Other programs running on your computer can still use it unless you set a token.
-- The token is sent in plain HTTP. For access from another computer, prefer an SSH tunnel to the loopback address.
-- `ORCHESTRATOR_WORKSPACE` limits where a task starts. It is not a sandbox: what an agent can read and change afterwards depends on the agent. Codex applies its own sandbox; ACP agents may have none.
-- Agents do not get `ORCHESTRATOR_*` variables or variables whose names look like secrets, except those of their own login. They can still read files that your user can read.
-
-## What you can do
-
-- Start tasks with an explicitly selected provider and working directory.
-- List sessions, inspect their state, cancel active work, and stream live events.
-- Check which provider adapters are available at runtime.
-- Store, search, archive, and delete provider-independent memories.
-- Use the HTTP API directly or through the CLI and terminal dashboard.
-
-The CLI and dashboard communicate with the server over HTTP. They do not access SQLite or launch agent processes directly.
-
-## HTTP API
-
-The local API currently provides:
+### HTTP API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Process liveness check. It does not check database or provider readiness. |
-| `POST` | `/api/v1/tasks` | Create and start a task. Repeating a request with the same task `id` returns the existing session; a different request with that `id` gets `409`. |
-| `GET` | `/api/v1/sessions` | List sessions, optionally only those of one `task_id`. |
-| `GET` | `/api/v1/sessions/{session_id}` | Read a session snapshot. |
-| `POST` | `/api/v1/sessions/{session_id}/cancel` | `accepted` means the orchestrator durably recorded cancellation intent. `provider_acknowledged` is nullable; `provider_acknowledgment_status` distinguishes `acknowledged`, `requested` (still stopping), `terminated` (the agent ignored the request and was killed), `finished_first`, `not_confirmed`, `timed_out` and `unknown`. Provider rejection is an API error. Use `session.status` to determine whether execution terminated; asynchronous providers may remain `cancelling`. |
-| `GET` | `/api/v1/sessions/{session_id}/events` | Subscribe to live session events using SSE. For a session that has already ended, the stream sends `session.ended` with the stored outcome and closes. |
-| `GET` | `/api/v1/providers` | List recognized providers and availability. |
-| `GET`, `POST` | `/api/v1/memories` | Search and create memories. |
-| `GET`, `DELETE` | `/api/v1/memories/{memory_id}` | Read or permanently delete a memory. |
-| `POST` | `/api/v1/memories/{memory_id}/archive` | Archive a memory. |
-
-Example request (Linux/macOS shell):
+| `GET` | `/health` | Liveness only |
+| `POST` | `/api/v1/tasks` | Start a task. The same `id` and content returns the existing session; different content gets `409` |
+| `GET` | `/api/v1/sessions` | List sessions; filter with `task_id` |
+| `GET` | `/api/v1/sessions/{session_id}` | Read a session |
+| `POST` | `/api/v1/sessions/{session_id}/cancel` | Request cancellation. `accepted` means the request was saved; `session.status` shows whether the agent stopped |
+| `GET` | `/api/v1/sessions/{session_id}/events` | Live events over SSE. For an ended session, sends `session.ended` and closes |
+| `GET` | `/api/v1/providers` | List providers, capabilities and readiness |
+| `POST` | `/api/v1/memories` | Create a memory |
+| `POST` | `/api/v1/memories/search` | Search memories |
+| `GET`, `PATCH`, `DELETE` | `/api/v1/memories/{memory_id}` | Read, update or permanently delete a memory |
+| `POST` | `/api/v1/memories/{memory_id}/archive` | Archive a memory |
+| `GET` | `/api/v1/diagnostics` | Cached server and provider checks |
+| `POST` | `/api/v1/diagnostics/probe` | Run the checks again without calling a model |
+| `POST` | `/api/v1/diagnostics/model-test` | Real model test; uses tokens and needs `confirm_cost` |
+| `POST` | `/api/v1/diagnostics/model-test/{session_id}/confirm` | Record the result of that test |
+| `GET` | `/api/v1/workspace` | Read-only view of a `path` in the workspace |
 
 ```bash
 curl -X POST http://127.0.0.1:8080/api/v1/tasks \
@@ -445,108 +476,19 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
   -d '{"task":{"id":"task-123","description":"Explain this repository","provider":"codex","working_directory":"/path/to/repository"}}'
 ```
 
-## Memory
+### Troubleshooting
 
-Memories are stored in SQLite and are independent of the agent provider. They can be global, task-scoped, or session-scoped, and working, episodic, or semantic. Search uses deterministic lexical matching; it does not use embeddings or a vector database. Expired working memories are excluded from search. Retrieved memories are supplied as untrusted reference context, separate from task instructions.
+| Problem | What to do |
+| --- | --- |
+| `doctor` cannot connect | Start the server. If you changed its address, set `ORCHESTRATOR_SERVER_URL` to match |
+| Codex is unavailable or a task does not start | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
+| Codex says that the model is not supported | Pass a model that your account can use, with `--model` or `CODEX_MODEL` |
+| An ACP agent fails or changes nothing | See [ACP troubleshooting](docs/provider-expansion/real-acp.md#troubleshooting) |
+| Events are missing | They are not replayed. Use `session get` for the saved state |
 
-See [`docs/memory.md`](docs/memory.md) for memory commands, scopes, and API examples.
+### More documentation
 
-## Architecture
-
-```mermaid
-flowchart TD
-    U["User / Developer"] --> CLI["CLI / Terminal Dashboard"]
-    U --> HTTP["HTTP API Client"]
-
-    CLI --> HTTP
-    HTTP --> API["HTTP API + SSE"]
-
-    API --> CO["Coordinator"]
-    CO --> PL["Planner"]
-    CO --> MEM["Memory Manager"]
-    CO --> SM["Session Manager"]
-
-    MEM --> DB[("SQLite")]
-    SM --> REG["Provider Registry"]
-    SM --> DB
-
-    REG --> CODEX["Codex Provider Adapter"]
-    CODEX --> PROC["Codex CLI Process"]
-    CODEX --> EB["Event Broker"]
-
-    EB --> API
-    API --> SSE["Server-Sent Events"]
-
-    DB --> REC["Recovery Service"]
-    REC --> SM
-
-    APP["Application Composition Root"] -. wires dependencies .-> API
-    APP -. wires dependencies .-> CO
-    APP -. wires dependencies .-> SM
-    APP -. initializes .-> REG
-    APP -. initializes .-> DB
-    APP -. initializes .-> EB
-```
-
-## Project layout
-
-```text
-cmd/server/           Server entry point
-cmd/orchestrator/     CLI entry point
-internal/domain/      Task, session, event, and memory models
-internal/orchestrator/Task coordination and planning
-internal/session/     Session lifecycle management
-internal/providers/   Provider registry and Codex adapter
-internal/api/         HTTP API and event streaming
-internal/codecontext/ Code search for run --context
-internal/cli/         HTTP client, commands, and terminal UI
-internal/storage/     SQLite persistence
-migrations/           Embedded database migrations
-docs/                 Guides and architecture decisions
-```
-
-## Troubleshooting
-
-**`doctor` cannot connect**
-
-Make sure the server is running. The CLI defaults to `http://127.0.0.1:8080`. If you changed `ORCHESTRATOR_HTTP_ADDR`, point the CLI at the matching URL, for example:
-
-```powershell
-$env:ORCHESTRATOR_SERVER_URL = 'http://127.0.0.1:8081'
-go run ./cmd/orchestrator doctor
-```
-
-**Codex provider is unavailable or task startup fails**
-
-Run `codex --version` and `codex login status` in the environment used to start the server. Check that `ORCHESTRATOR_ENABLED_PROVIDERS` includes `codex` and review the server's startup output.
-
-**You missed session events**
-
-Events are live-only and held in memory. They are not replayed after reconnect or a server restart. Reconnect with `session logs` and use `session get` for the current persisted snapshot.
-
-## Current limitations
-
-- Codex is built in. The generic ACP adapter has been verified on Windows only: with codex-acp 2.18.0, claude-agent-acp 0.119.2 and, in a few small tasks, Antigravity CLI 1.6.2 and 1.6.4 ([what was tested](docs/provider-expansion/real-acp.md)); every other agent or version still needs its own verification. Catalogued provider names alone do not imply compatibility or readiness.
-- The optional API token is all-or-nothing: there are no users, roles or TLS. Do not expose the API to an untrusted network.
-- `/health` checks process liveness only, not readiness.
-- Session state is persisted in SQLite, but event history is not.
-- Memory search is lexical rather than semantic/vector search.
-- Real Codex integration is an opt-in manual verification. See [`docs/codex-integration.md`](docs/codex-integration.md).
-
-## Development
-
-Run the Go tests from the repository root:
-
-```powershell
-go test ./...
-```
-
-More details:
-
-- [Interactive dashboard](docs/interactive-tui.md)
-- [Memory guide](docs/memory.md)
-- [Codex integration verification](docs/codex-integration.md)
-- [Codex runtime audit and verification limits](docs/codex-runtime-audit.md)
-- [Recovery behavior](docs/recovery.md)
-- [Architecture specification](SKILL.md)
-- [Architecture decisions](docs/decisions/README.md)
+- [Setup, readiness and dashboard behaviour](docs/productization.md)
+- [Codex process audit](docs/codex-runtime-audit.md)
+- [ACP protocol client](docs/provider-expansion/acp-v1-foundation.md), [ACP adapter](docs/provider-expansion/acp-provider-adapter.md) and [process supervisor](docs/provider-expansion/process-supervisor.md)
+- Earlier integration notes for [Claude](docs/provider-expansion/claude-integration.md) and [OpenCode](docs/provider-expansion/opencode-integration.md)
