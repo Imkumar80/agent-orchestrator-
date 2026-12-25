@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,7 @@ func (p *scriptedProcess) WaitForTreeCleanup(context.Context) processCleanupResu
 
 func scripted(t *testing.T, config Config, lines ...string) error {
 	t.Helper()
+	config.ExecutablePath = os.Args[0] // Never run: the runtime is scripted.
 	provider, err := NewProvider(config)
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +111,7 @@ func TestOutputLineLimit(t *testing.T) {
 
 func TestEndedRunsAreBounded(t *testing.T) {
 	t.Setenv("CODEX_FAKE_MODE", "success")
-	provider := newFakeProvider(t, Config{})
+	provider := newFakeProvider(t, Config{ExecutablePath: os.Args[0]})
 	provider.runtime = scriptedRuntime{output: `{"type":"thread.started","thread_id":"thread"}` + "\n"}
 	for i := range keptOutcomes + 8 {
 		id := fmt.Sprintf("ended-%d", i)
