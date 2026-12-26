@@ -132,7 +132,7 @@ One server can run many tasks at once, with the same or different agents. Start 
 - **Tracking.** Each attempt is one session with its own ID, status, token usage and process tree. Operations on one session are serialized without blocking the others.
 - **Events.** An adapter stamps each event with its session ID, and the broker delivers it only to that session's subscribers. A subscriber that falls too far behind is disconnected, so it cannot slow the others down.
 - **Cancellation and cleanup.** Cancelling affects one session. The agent is asked or made to stop, depending on the adapter, and its process tree is terminated and checked. On Windows the Job Object must report no active processes. On Unix, a child that leaves its process group is outside that check.
-- **Verification.** Your test command runs only if the agent completed and changed something. If it fails, the shortened output goes back to the agent, up to `--attempts`. Built-in Codex continues its conversation. ACP agents start a new one, with the task, the test output and the code so far.
+- **Verification.** Your test command runs only if the agent completed and changed something. If it fails, the output, shortened and without progress-bar updates, goes back to the agent, up to `--attempts`. Built-in Codex continues its conversation. ACP agents start a new one, with the task, the test output and the code so far.
 
 ### Evidence: three real agents at once
 
@@ -406,6 +406,7 @@ Put options before `--`.
 | `--model NAME` | Model for the task |
 | `--strong-model NAME` | Model for the last attempt, when there is more than one |
 | `--budget TOKENS` | Stop once this many tokens are used, including cached input. Usage is known only after a model call, so the total can go over. Unfinished work is kept but not tested |
+| `--test-timeout DURATION` | Stop the test command, and the programs it started, after this long (default `30m`; `0` means no limit). The run then ends as not passed, without a retry |
 | `--context` | Add matching code to the first attempt. Works best when the task names a function or type |
 
 Built-in Codex gets its own Go build cache, in `agent-orchestrator/agent-cache` under your user cache directory, because its sandbox cannot write to yours. You can delete it when no agent is running.
