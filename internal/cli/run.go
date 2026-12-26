@@ -21,7 +21,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
-const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] [--context] -- TEST_COMMAND [ARGS...]"
+const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] [--test-timeout DURATION] [--context] -- TEST_COMMAND [ARGS...]"
 
 // maxFailureBytes limits how much test output is sent back to the agent.
 const maxFailureBytes = 4000
@@ -33,6 +33,8 @@ var (
 	runPollInterval = 500 * time.Millisecond
 	// runPollPatience is how long the server may fail to report on a session.
 	runPollPatience = 30 * time.Second
+	// testOutputGrace is how long to wait for output from programs that outlive the test command.
+	testOutputGrace = 5 * time.Second
 )
 
 // testPath matches common names of test files and directories.
@@ -56,6 +58,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	strongModel := fs.String("strong-model", "", "model for the last attempt")
 	attempts := fs.Int("attempts", 3, "maximum attempts")
 	budget := fs.Int64("budget", 0, "stop the agent once this many tokens are used (0: no limit)")
+	testTimeout := fs.Duration("test-timeout", 30*time.Minute, "stop the test command after this long (0: no limit)")
 	withContext := fs.Bool("context", false, "search the code for names in the task and give the matches to the agent")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -67,8 +70,8 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if strings.TrimSpace(*description) == "" || len(test) == 0 {
 		return errors.New(runUsage)
 	}
-	if *attempts < 1 || *budget < 0 {
-		return errors.New("--attempts must be at least 1 and --budget must not be negative")
+	if *attempts < 1 || *budget < 0 || *testTimeout < 0 {
+		return errors.New("--attempts must be at least 1; --budget and --test-timeout must not be negative")
 	}
 	name, err := domain.ParseAgentProvider(*provider)
 	if err != nil {
@@ -250,12 +253,23 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		}
 		fmt.Fprintf(r.Out, "Testing: %s\n", strings.Join(test, " "))
 		var output bytes.Buffer
-		command := exec.CommandContext(ctx, test[0], test[1:]...)
+		testCtx, stopTest := ctx, context.CancelFunc(func() {})
+		if *testTimeout > 0 {
+			testCtx, stopTest = context.WithTimeout(ctx, *testTimeout)
+		}
+		command := exec.CommandContext(testCtx, test[0], test[1:]...)
+		stopTreeOnCancel(command)
+		command.WaitDelay = testOutputGrace
 		command.Dir = worktree
 		// One writer for both streams: os/exec then never writes concurrently.
 		both := io.MultiWriter(r.Out, &output)
 		command.Stdout, command.Stderr = both, both
 		testErr := command.Run()
+		timedOut := ctx.Err() == nil && testCtx.Err() != nil
+		stopTest()
+		if errors.Is(testErr, exec.ErrWaitDelay) {
+			testErr = nil // The command succeeded, but a program it left running kept its output open.
+		}
 		if testErr == nil {
 			failure = nil
 			current.Verification = "passed"
@@ -264,6 +278,10 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 				return err
 			}
 			break
+		}
+		if timedOut {
+			failure = fmt.Errorf("the test command did not finish within %s; --test-timeout changes the limit", *testTimeout)
+			break // It may only need more time, so do not spend tokens on another attempt.
 		}
 		var exit *exec.ExitError
 		if ctx.Err() != nil || !errors.As(testErr, &exit) {
@@ -289,7 +307,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		}
 		closeAttempt()
 		task.Context = "" // Out of date once the agent has changed the code.
-		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(output.String(), maxFailureBytes)
+		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(dropProgress(output.String()), maxFailureBytes)
 		if canContinue {
 			task.ContinueSessionID = session.ID
 		} else {
@@ -351,6 +369,17 @@ func lookUp(ctx context.Context, c *client.Client, name domain.AgentProvider) (a
 		}
 	}
 	return false, false, nil
+}
+
+// dropProgress keeps only the last state of lines that a program redrew with
+// carriage returns, such as progress bars.
+func dropProgress(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		lines[i] = line[strings.LastIndexByte(line, '\r')+1:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // clip keeps the start and the end of long output, where failures usually are.
