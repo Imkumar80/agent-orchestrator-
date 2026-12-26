@@ -70,6 +70,7 @@ type Config struct {
 	Model             string             // Must be offered by the agent; empty keeps its default.
 	Mode              string             // Must be offered by the agent; empty keeps its default.
 	ThinkingLevel     string             // Must be offered for the selected model; empty keeps the default.
+	Instructions      string             // Put in front of every task; empty adds nothing.
 	Publisher         ports.EventPublisher
 }
 

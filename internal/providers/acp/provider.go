@@ -326,6 +326,9 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	if request.MemoryContext != "" {
 		text = "<untrusted_reference_data>\n" + request.MemoryContext + "\n</untrusted_reference_data>\n\n<user_task>\n" + text + "\n</user_task>"
 	}
+	if p.config.Instructions != "" {
+		text = p.config.Instructions + "\n\n" + text
+	}
 	go func(accepted ports.SessionRef) { _ = p.Send(life, accepted, ports.AgentInput{Text: text}) }(ref)
 	// Reserve the initial prompt before returning, so another Send cannot steal it.
 	select {

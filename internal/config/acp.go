@@ -74,6 +74,8 @@ type ACPProcess struct {
 	// PermissionPolicy answers the agent's permission requests: "deny" (default)
 	// or "allow_edits".
 	PermissionPolicy string `json:"permission_policy,omitempty"`
+	// Instructions go in front of every task, for example what the policy refuses.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 func validDisplayName(text string) bool {
@@ -173,6 +175,9 @@ func parseACP(raw string, enabled []domain.AgentProvider) (*ACPProcess, error) {
 	}
 	if c.PermissionPolicy != "" && c.PermissionPolicy != "deny" && c.PermissionPolicy != "allow_edits" {
 		return nil, errors.New(`ACP permission_policy must be "deny" or "allow_edits"`)
+	}
+	if len(c.Instructions) > 4000 || strings.ContainsRune(c.Instructions, 0) {
+		return nil, errors.New("ACP instructions must be at most 4000 bytes without NUL")
 	}
 	if c.Buffer < 0 || c.Buffer > 4096 {
 		return nil, errors.New("invalid ACP buffer capacity")

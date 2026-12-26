@@ -204,6 +204,13 @@ mode. **Only a few small tasks were run, so treat it as experimental.**
 The example uses `deny`, so **the agent can answer but not edit**. For coding tasks set
 `permission_policy` to `allow_edits`; commands are still refused.
 
+**In a large repository, a refused command can end the task.** On 2026-12-26 Antigravity got
+two tasks in the Hugo repository, twice each. Each time it first searched the code with
+commands such as `rg`, was refused, and ended its turn after 9 to 14 seconds without changing
+anything. The example's `instructions` therefore tell it to use its built-in file tools.
+**That has not been tried with the real agent yet.** Older copies of the example do not have
+this setting, so add it to them.
+
 | Antigravity mode | The agent's description |
 |---|---|
 | `default` | Asks before edits and commands |
@@ -366,7 +373,7 @@ that this is ready for production. Not tested with real agents:
 | Antigravity: `doctor` shows `auth=unknown` | Expected; its login cannot be checked. `run` still works, but the dashboard lets you select it only after `doctor --test-model antigravity --confirm-cost`, which uses tokens |
 | `ACP executable_lookup_failed` | The `executable` path is wrong; correct it |
 | Antigravity does not start, or its session fails | Run `agy` in a terminal and sign in again |
-| Antigravity answers but changes nothing | Set `permission_policy` to `allow_edits` |
+| Antigravity answers but changes nothing | Set `permission_policy` to `allow_edits`, and `instructions` as in the [example](../../configs/antigravity-acp.example.json) |
 | A `.cmd` or `.bat` executable is rejected | Use `node.exe` with the script's path in `args` |
 
 ## Repeat the real test
