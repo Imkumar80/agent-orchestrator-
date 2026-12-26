@@ -208,8 +208,12 @@ The example uses `deny`, so **the agent can answer but not edit**. For coding ta
 two tasks in the Hugo repository, twice each. Each time it first searched the code with
 commands such as `rg`, was refused, and ended its turn after 9 to 14 seconds without changing
 anything. The example's `instructions` therefore tell it to use its built-in file tools.
-**That has not been tried with the real agent yet.** Older copies of the example do not have
-this setting, so add it to them.
+Older copies of the example do not have this setting, so add it to them.
+
+With these instructions, one of the two tasks was run once more. Antigravity asked for no
+commands, read the right files and changed them. **The task still did not pass:** the fix
+broke 3 existing tests. It used 297,323 tokens, 244,977 of them cached input, and there was
+only one attempt, so no retry was tested. No task in a large repository has passed yet.
 
 | Antigravity mode | The agent's description |
 |---|---|
@@ -250,7 +254,8 @@ On Windows, Antigravity keeps its login in Windows Credential Manager, as
 | Every attempt fails its tests | No | Yes |
 | Cancel during a command or an edit | No | No |
 | Running beside Codex and Claude | Yes, 1.6.4, [two short runs](#three-agents-at-once) | Partly |
-| Server crash, large tasks, Linux | No | Partly |
+| A task in a large repository | Tried, [not passed](#permissions) | No |
+| Server crash, Linux | No | Partly |
 
 Two coding tasks without a retry, fixes of one and three lines, used about 26,000 and
 39,000 tokens, much of it cached input. It is not known whether `--disable-telemetry`
