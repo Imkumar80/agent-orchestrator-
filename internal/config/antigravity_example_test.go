@@ -31,6 +31,9 @@ func TestAntigravityExample(t *testing.T) {
 	if c.Name != "antigravity" || c.DisplayName != "Google Antigravity" || c.Runtime != "antigravity" || c.Transport != "stdio" || c.Model != "gemini-4-hydrogen" || c.Mode != "default" || c.ThinkingLevel != "low" || c.PermissionPolicy != "deny" {
 		t.Errorf("unexpected example: %+v", c)
 	}
+	if !strings.Contains(c.Instructions, "Do not run commands") {
+		t.Errorf("the example does not say that commands are refused: %q", c.Instructions)
+	}
 	// No other login's variables, no sign-in started by the server, no secrets.
 	if c.LoginProvider() != "" || c.AuthMethodID != "" || c.LoadSessionID != "" {
 		t.Errorf("unexpected login settings: %+v", c)
@@ -63,6 +66,15 @@ func TestThinkingLevelParsing(t *testing.T) {
 		}
 		if c, err := parseACP(string(raw), []domain.AgentProvider{domain.AgentProvider(name)}); err != nil || c.ThinkingLevel != "" {
 			t.Errorf("%s: %+v, %v", name, c, err)
+		}
+	}
+}
+
+func TestInstructionsLimit(t *testing.T) {
+	for text, valid := range map[string]bool{"": true, strings.Repeat("a", 4000): true, strings.Repeat("a", 4001): false, `\u0000`: false} {
+		_, err := parseACP(`{"name":"codex","executable":"agent","instructions":"`+text+`"}`, []domain.AgentProvider{"codex"})
+		if (err == nil) != valid {
+			t.Errorf("%d bytes: %v", len(text), err)
 		}
 	}
 }

@@ -22,6 +22,7 @@ profile accepts the same object as `acp`.
 | `mode`, `model` | The agent's own | Must be offered by the agent, or tasks do not start |
 | `thinking_level` | The agent's own | Must be offered by the agent for the selected model, or tasks do not start. Names differ between agents; `low`, `medium` and `high` are common. |
 | `permission_policy` | `deny` | `deny` or `allow_edits` ([details](real-acp.md#mode-and-permissions)) |
+| `instructions` | None | Text put in front of every task, up to 4000 bytes, for example what `permission_policy` refuses. It costs tokens on every task. |
 | `startup_timeout` | `2m` | For launching, connecting and creating the session |
 | `shutdown_timeout`, `drain_timeout`, `event_timeout` | `2s`, `2s`, `1s` | For stopping, reading remaining output, and publishing one event |
 | `buffer` | `64` | Queued updates, up to 4096 |

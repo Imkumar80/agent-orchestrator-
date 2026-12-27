@@ -21,5 +21,6 @@
   "model": "gemini-4-hydrogen",
   "mode": "default",
   "thinking_level": "low",
-  "permission_policy": "deny"
+  "permission_policy": "deny",
+  "instructions": "Commands are refused in this session, including searches such as rg and git grep. Do not run commands. Use your built-in tools to list, search, read and edit files. If a request is refused, continue the task another way that is allowed. The tests run after you finish."
 }
