@@ -42,7 +42,7 @@ func (r Runner) accept(ctx context.Context, args []string) error {
 
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return err
+		return fmt.Errorf("use this command inside a Git repository, or name one with --repo: %w", err)
 	}
 	// Two merges into one checkout at the same time can undo each other's work.
 	common, err := git(ctx, root, "rev-parse", "--git-common-dir")
@@ -170,7 +170,7 @@ func branchWorktree(ctx context.Context, root, branch string) (string, error) {
 			return path, nil
 		}
 	}
-	return "", fmt.Errorf("this repository has no worktree for %s", branch)
+	return "", fmt.Errorf("this repository has no worktree for %s; use the task ID that 'run' printed, in the repository where you ran it", branch)
 }
 
 func findRunRecord(path, id string) (runRecord, bool, error) {

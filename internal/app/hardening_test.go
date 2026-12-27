@@ -90,6 +90,12 @@ func TestHardeningAgent(t *testing.T) {
 			reply(request.ID, map[string]any{"sessionId": native})
 		case "session/prompt":
 			switch {
+			case bytes.Contains(request.Params, []byte("leaks keys")):
+				leakKeys(func(text string) {
+					send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": native, "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}}}})
+				})
+				send(map[string]any{"id": request.ID, "error": map[string]any{"code": -32000, "message": "refused: " + hiddenKey}})
 			case bytes.Contains(request.Params, []byte("stubborn")):
 				stubborn = true
 			case bytes.Contains(request.Params, []byte("hang")):

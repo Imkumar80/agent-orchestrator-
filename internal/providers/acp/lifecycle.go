@@ -16,6 +16,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 type turnResult struct {
@@ -349,7 +350,7 @@ func (p *Provider) finalize(r *execution, result protocol.PromptResult, promptEr
 					errorCode = cause.Code
 				}
 			}
-			payload, _ := json.Marshal(map[string]any{"status": status, "error_code": errorCode, "stop_reason": result.StopReason, "native_session_id": r.ref.NativeProviderSessionID, "root": map[string]any{"observed": r.rootObserved, "succeeded": r.root.Succeeded, "has_exit_code": r.root.HasExitCode, "exit_code": r.root.ExitCode}, "cleanup": map[string]any{"confirmed": r.cleanup.Confirmed, "authoritative": r.cleanup.Authoritative, "termination_requested": r.cleanup.TerminationRequested, "scope": r.cleanup.Scope, "output_truncated": r.cleanup.OutputTruncated}, "cleanup_error": cleanupErr != nil})
+			payload, _ := json.Marshal(map[string]any{"status": status, "error_code": errorCode, "stop_reason": redact.Event(string(result.StopReason)), "native_session_id": r.ref.NativeProviderSessionID, "root": map[string]any{"observed": r.rootObserved, "succeeded": r.root.Succeeded, "has_exit_code": r.root.HasExitCode, "exit_code": r.root.ExitCode}, "cleanup": map[string]any{"confirmed": r.cleanup.Confirmed, "authoritative": r.cleanup.Authoritative, "termination_requested": r.cleanup.TerminationRequested, "scope": r.cleanup.Scope, "output_truncated": r.cleanup.OutputTruncated}, "cleanup_error": cleanupErr != nil})
 			r.mu.Unlock()
 			if err := p.publish(r, eventType, payload, true); err != nil {
 				outcome = failure("terminal_publication_failed", errors.Join(outcome, err))
@@ -484,14 +485,14 @@ func (p *Provider) consume(r *execution) {
 			var value any
 			// Opaque extension numbers must retain their JSON lexemes while we
 			// recursively filter sensitive keys, without float64 conversion.
-			decoder := json.NewDecoder(bytes.NewReader(update.Update))
+			decoder := json.NewDecoder(bytes.NewReader(redact.JSON(update.Update)))
 			decoder.UseNumber()
 			if err := decoder.Decode(&value); err != nil {
 				r.fail(err)
 				continue
 			}
-			payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": update.Kind, "data": sanitizeUpdate(update.Kind, value)})
-			payload = providers.BoundOutput("stdout", update.Kind, payload)
+			payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": redact.Event(update.Kind), "data": sanitizeUpdate(update.Kind, value)})
+			payload = providers.BoundOutput("stdout", redact.Event(update.Kind), payload)
 			if err := p.publish(r, "provider.output", payload, false); err != nil {
 				r.fail(err)
 			}

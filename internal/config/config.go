@@ -146,7 +146,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	providersValue := get(EnvEnabledProviders, DefaultEnabledAgents)
 	if providersValue == "" {
-		return Config{}, fmt.Errorf("%s must contain at least one provider", EnvEnabledProviders)
+		return Config{}, fmt.Errorf("no agent is enabled; run 'agent-orchestrator setup' and enter a provider such as codex, or set %s", EnvEnabledProviders)
 	}
 	seen := make(map[domain.AgentProvider]struct{})
 	for _, item := range strings.Split(providersValue, ",") {

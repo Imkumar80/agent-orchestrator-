@@ -39,6 +39,13 @@ func TestMain(m *testing.M) {
 func fakeCodex() {
 	prompt, _ := io.ReadAll(os.Stdin)
 	fmt.Printf(`{"type":"thread.started","thread_id":"thread-%d"}`+"\n"+`{"type":"turn.started"}`+"\n", os.Getpid())
+	if strings.Contains(string(prompt), "leaks keys") {
+		leakKeys(func(text string) {
+			fmt.Printf(`{"type":"item.completed","item":{"type":"agent_message","text":%s}}`+"\n", jsonText(text))
+		})
+		fmt.Printf(`{"type":"turn.failed","error":{"message":%s}}`+"\n", jsonText("refused: "+hiddenKey))
+		os.Exit(1)
+	}
 	if name := workName.FindString(string(prompt)); name != "" {
 		work(name, func(text string) {
 			fmt.Printf(`{"type":"item.completed","item":{"type":"agent_message","text":%q}}`+"\n", text)

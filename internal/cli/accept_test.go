@@ -96,7 +96,7 @@ func TestAcceptRefusesWithoutChangingAnything(t *testing.T) {
 		wantErr  string
 	}{
 		{"failed run", acceptID, false, nil, "did not pass (tests failed)"},
-		{"unknown task", "task_2", true, nil, "no worktree for agent/task_2"},
+		{"unknown task", "task_2", true, nil, "use the task ID that 'run' printed"},
 		{"own uncommitted changes", acceptID, true, func(t *testing.T, repo, _ string) {
 			writeFile(t, filepath.Join(repo, "code.txt"), "my edit")
 		}, "commit or stash your own changes"},

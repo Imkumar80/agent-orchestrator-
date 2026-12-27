@@ -98,3 +98,16 @@ func TestLargeCodexTerminalOutputIsShortened(t *testing.T) {
 		})
 	}
 }
+
+func TestKeysInTerminalOutputAreHiddenBeforeItIsShortened(t *testing.T) {
+	// So many keys that both cuts would fall inside one.
+	updates, all := runTerminalOutput(t, "\x1b[31msk-SHORTa\x1b[0mBCDEFGHIJKLMNOP\n", 40000)
+	if len(updates) < 3 || updates[2]["toolCallId"] != "read" || !strings.Contains(all, "bytes left out") {
+		t.Fatal("the output was not shortened")
+	}
+	for _, leak := range []string{"SHORT", "BCDEF", "MNOP"} {
+		if strings.Contains(all, leak) {
+			t.Errorf("the events contain %q", leak)
+		}
+	}
+}

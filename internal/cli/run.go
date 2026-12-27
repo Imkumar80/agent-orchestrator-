@@ -92,7 +92,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return err
+		return fmt.Errorf("use this command inside a Git repository, or name one with --repo: %w", err)
 	}
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD")
 	if err != nil {
@@ -402,9 +402,12 @@ func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err e
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	var answered *client.APIError
+	if errors.Is(err, client.ErrUnreachable) {
+		return err // The request never reached a server.
+	}
 	if !errors.As(err, &answered) {
 		if stopErr := c.StopTask(stopCtx, id); stopErr != nil {
-			return fmt.Errorf("%w (could not confirm that no agent is running for %s: %v)", err, id, stopErr)
+			return fmt.Errorf("%w\nwarning: the agent may still be running and using tokens for task %s, because the server could not confirm its state (%v); when the server is reachable, find the task with 'agent-orchestrator session list --json' and stop it with 'agent-orchestrator session cancel SESSION_ID'", err, id, stopErr)
 		}
 		return err
 	}

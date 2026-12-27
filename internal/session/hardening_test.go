@@ -44,3 +44,35 @@ func TestFailureReasonsCannotControlTheTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenCharactersDoNotRevealKeys(t *testing.T) {
+	for _, reason := range []string{
+		"x\x1bsk-SHORTa\u200bBCDEFGHIJKLMNOP",
+		"\x1b[31msk-SHORTaBCDEFGHIJKLMNOP\x1b[0m",
+		"sk-SHORTaBC\x1b[0mDEFGHIJKLMNOP",
+		"api_key\x1b[0m=\x1b[33mSHORTaBCDEFGHIJKLMNOP",
+		"sk-SHORTaBC\u034fDEFGHIJKLMNOP", "sk-SHORTaBC\u3164DEFGHIJKLMNOP", "sk-SHORTaBC\u2028DEFGHIJKLMNOP",
+		"sk-SHORTaBCDEFGHIJ\x01KLMNOP",
+		"sk-SHORTaBC\xffDEFGHIJKLMNOP",
+		`{"message":"\u001b[31msk-SHORTaBC\u200bDEFGHIJKLMNOP"}`,
+	} {
+		got := boundedFailureReason("login failed: " + reason + " (retry)")
+		for _, leak := range []string{"SHORT", "DEFG", "KLMN"} {
+			if strings.Contains(got, leak) {
+				t.Errorf("%+q: reason = %+q", reason, got)
+				break
+			}
+		}
+		if !strings.HasPrefix(got, "login failed: ") || !strings.HasSuffix(got, "(retry)") || !strings.Contains(got, "[redacted]") {
+			t.Errorf("%+q: reason = %+q", reason, got)
+		}
+	}
+}
+
+func TestOrdinaryWordsInReasonsAreKept(t *testing.T) {
+	for _, reason := range []string{"skip_integration_tests failed", "skeletonanimation is missing", "ghostwriter-component not found"} {
+		if got := boundedFailureReason(reason); got != reason {
+			t.Errorf("%q became %q", reason, got)
+		}
+	}
+}

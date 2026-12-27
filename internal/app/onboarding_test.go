@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/Imkumar80/agent-orchestrator-/internal/app"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli"
 	"github.com/Imkumar80/agent-orchestrator-/internal/cli/client"
 	"github.com/Imkumar80/agent-orchestrator-/internal/config"
@@ -17,6 +18,13 @@ import (
 	"testing"
 	"time"
 )
+
+func init() {
+	app.SessionLogs = func(ctx context.Context, server, session string, out io.Writer) error {
+		r := cli.Runner{Out: out, Err: io.Discard, LookupEnv: func(string) (string, bool) { return "", false }}
+		return r.Run(ctx, []string{"--server", server, "session", "logs", session})
+	}
+}
 
 func TestOnboardingControlledACPAgent(t *testing.T) {
 	if os.Getenv("ORCH_ONBOARDING_AGENT") != "1" {
@@ -176,5 +184,24 @@ func TestOnboardingProfileDaemonDiagnosticsTaskAndWorkspace(t *testing.T) {
 	}
 	if response.Session.ID == domain.SessionID(response.Session.NativeProviderSessionID) {
 		t.Fatal("canonical/native identity conflated")
+	}
+}
+
+func TestServerSaysHowToChangeABusyPort(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	env := map[string]string{
+		config.EnvHTTPAddress: busy.Addr().String(), config.EnvDatabasePath: filepath.Join(t.TempDir(), "sessions.db"), config.EnvCodexExecutable: os.Args[0],
+	}
+	cfg, err := config.LoadFromLookup(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.RunWithConfig(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), config.EnvHTTPAddress) || !strings.Contains(err.Error(), "agent-orchestrator setup") {
+		t.Fatalf("error = %v", err)
 	}
 }

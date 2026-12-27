@@ -79,7 +79,12 @@ Credential-shaped keys and `_meta` are removed recursively from update data. The
 exception is the command output and exit code that codex-acp puts in the `_meta` of a
 `tool_call_update` (`terminal_output_delta` and `terminal_exit`). Output over 128 KiB in
 one update keeps its start and end, and is marked `truncated`.
-This does not guarantee that model-generated text or command output contains no secrets.
+In all agent text, known API key formats and authorization values are replaced by
+`[redacted]` before an event is published, also when terminal codes or invisible
+characters split them. Codex events are treated the same way. Other assignments, like
+`password = ...`, are kept, because agents show source code. A key split across two
+events is not recognised. This does not guarantee that model-generated text or command
+output contains no secrets.
 Prompts, environment values and raw protocol errors are not logged by the adapter.
 Errors retain underlying causes for `errors.Is`/`errors.As` but render safe codes.
 Stderr is always drained and counted; an optional programmatic diagnostic setting
@@ -371,7 +376,7 @@ callback. Missing/erroring callbacks cannot approve. Filesystem/terminal service
 are not advertised. User callbacks and injected publishers must cooperate with
 context cancellation: bounded waiting is not forced termination of Go callbacks.
 No process sandbox equivalence is inferred from ACP permission denial. Generated
-text cannot be guaranteed secret-free by credential-key filtering alone.
+text cannot be guaranteed secret-free by filtering keys and known formats.
 
 Canonical/native/process identity remain separate. A known canonical ID plus a
 different nonempty native ID is rejected. Native strings can repeat on independent

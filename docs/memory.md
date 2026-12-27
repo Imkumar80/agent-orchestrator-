@@ -48,7 +48,7 @@ For a given term, only its strongest text match is counted. Results sort by scor
 
 ## Task context
 
-Before session creation, the coordinator asks the injected memory manager for global and same-task matches against the task description. The manager ranks results, keeps a deterministic order, and enforces the configured byte limit. It labels the material as untrusted reference data, separate from the authoritative user task. The Codex adapter preserves the task and serializes the task and reference block as separate JSON strings in its prompt. Other adapters can ignore `MemoryContext` until they implement a safe provider-specific prompt strategy.
+Before session creation, the coordinator asks the injected memory manager for global and same-task matches against the task description. The manager ranks results, keeps a deterministic order, and enforces the configured byte limit. It labels the material as untrusted reference data, separate from the authoritative user task. The Codex adapter preserves the task and serializes the task and reference block as separate JSON strings in its prompt. The ACP adapter puts the reference block in front of the task, each inside its own labelled tags.
 
 Memory retrieval errors fail task submission rather than silently running without requested context. Set `ORCHESTRATOR_MEMORY_ENABLED=false` to run tasks without retrieval. The initial version does not automatically extract or store memories from agent output.
 
@@ -94,5 +94,5 @@ Memory create/get/search accept `--json` for machine-readable output. Deletion i
 - Retrieval is lexical and deterministic, not semantic.
 - User and project scopes are unavailable until those domain entities exist.
 - Memory extraction and verification are manual; no model automatically promotes statements to facts.
-- Task context is currently delivered through the Codex CLI adapter. The provider-neutral field preserves compatibility for future adapters, which must decide whether and how to use it safely.
+- Task context is delivered through the Codex CLI and ACP adapters. It is only labelled as untrusted text in the prompt, so an agent may still follow it.
 - Memory persistence is SQLite-backed, while session events remain in-memory and non-durable.

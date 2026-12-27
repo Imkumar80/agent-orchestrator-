@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
@@ -21,6 +23,9 @@ import (
 )
 
 const DefaultBaseURL = "http://127.0.0.1:8080"
+
+// ErrUnreachable means that no connection was made, so nothing was sent.
+var ErrUnreachable = errors.New("server is unreachable")
 
 // requestTimeout is how long an ordinary request may take to be answered.
 const requestTimeout = 10 * time.Second
@@ -41,7 +46,14 @@ func (c *Client) do(client *http.Client, req *http.Request) (*http.Response, err
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	return client.Do(req)
+	var sent atomic.Bool // A redirect can fail to connect after the first request arrived.
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}))
+	resp, err := client.Do(req)
+	var network *net.OpError
+	if errors.As(err, &network) && network.Op == "dial" && !sent.Load() {
+		return nil, fmt.Errorf("%w at %s; start it with 'agent-orchestrator serve': %w", ErrUnreachable, c.base, err)
+	}
+	return resp, err
 }
 
 func (c *Client) BaseURL() string {
@@ -198,14 +210,23 @@ type MemoryResultsResponse struct {
 // CreateTask waits until the agent has started, however long that takes; use ctx
 // to give up. If the connection fails, the request is repeated with the same task
 // ID: the server then returns the session it already created, if any. After an
-// error that is not an APIError, the task may still be running; see StopTask.
+// error that is neither an APIError nor ErrUnreachable, the task may still be
+// running; see StopTask.
 func (c *Client) CreateTask(ctx context.Context, task domain.Task) (TaskResponse, error) {
 	var out TaskResponse
 	body := map[string]any{"task": map[string]any{"id": task.ID, "description": task.Description, "provider": task.Provider, "working_directory": task.WorkingDirectory, "context": task.Context, "model": task.Model, "continue_session_id": task.ContinueSessionID}}
+	var lost error // The first failure after which the server may have the task.
 	for attempt := 1; ; attempt++ {
 		err := c.send(ctx, c.slow, http.MethodPost, "/api/v1/tasks", body, &out)
 		var answered *APIError
-		if err == nil || errors.As(err, &answered) || task.ID == "" || attempt == 3 {
+		done := err == nil || errors.As(err, &answered)
+		if err != nil && lost != nil && (answered == nil || answered.SessionID == "") {
+			// Not wrapped: this failure says nothing about the earlier request.
+			err = fmt.Errorf("%w; then %v", lost, err)
+		} else if !done && !errors.Is(err, ErrUnreachable) {
+			lost = err
+		}
+		if done || task.ID == "" || attempt == 3 {
 			return out, err
 		}
 		select {

@@ -143,3 +143,92 @@ func TestStartReportsOccupiedPortWithoutStoppingItsOwner(t *testing.T) {
 	}
 	response.Body.Close()
 }
+
+func TestCommandsSayHowToStartAnUnreachableServer(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	for _, command := range [][]string{
+		{"doctor"}, {"provider", "list"}, {"session", "list"}, {"session", "logs", "ses_1"},
+		{"task", "create", "--description", "x"}, {"memory", "search", "--query", "x"},
+	} {
+		err := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), append([]string{"--server", server.URL}, command...))
+		if err == nil || strings.Count(err.Error(), "agent-orchestrator serve") != 1 || !strings.Contains(err.Error(), server.URL) {
+			t.Errorf("%v: error = %v", command, err)
+		}
+	}
+}
+
+func TestStartSaysHowToMatchTheServerAddress(t *testing.T) {
+	r := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: func(k string) (string, bool) {
+		if k == config.EnvHTTPAddress {
+			return "127.0.0.1:1", true
+		}
+		return "", false
+	}}
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	err := r.Run(context.Background(), []string{"--server", server.URL, "start", "--no-tui"})
+	if err == nil || !strings.Contains(err.Error(), "ORCHESTRATOR_SERVER_URL=http://127.0.0.1:1") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestSetupRefusesABadAddressBeforeAskingForProviders(t *testing.T) {
+	dir := t.TempDir()
+	var out strings.Builder
+	r := Runner{In: strings.NewReader(dir + "\n8081\n\nskip\nyes\n"), Out: &out, Err: io.Discard, LookupEnv: emptyEnv}
+	err := r.Run(context.Background(), []string{"--config", filepath.Join(dir, "profile.json"), "setup"})
+	if err == nil || !strings.Contains(err.Error(), "host:port") || strings.Contains(out.String(), "Provider [") {
+		t.Fatalf("error = %v\n%s", err, &out)
+	}
+}
+
+func TestRunAndAcceptOutsideARepositorySayWhereToRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		io.WriteString(w, `{"providers":[{"name":"codex","available":true}]}`)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	for _, command := range [][]string{{"run", "--description", "x", "--repo", dir, "--", "true"}, {"accept", "--repo", dir, "task_1"}} {
+		err := Runner{Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}.Run(context.Background(), append([]string{"--server", server.URL}, command...))
+		if err == nil || !strings.Contains(err.Error(), "--repo") || !strings.Contains(err.Error(), "not a git repository") {
+			t.Errorf("%v: error = %v", command, err)
+		}
+	}
+}
+
+func TestSetupSavesWhereOtherCommandsRead(t *testing.T) {
+	home, workspace := t.TempDir(), t.TempDir()
+	env := map[string]string{"HOME": home, "APPDATA": home}
+	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	setup := func(address string, args ...string) {
+		t.Helper()
+		input := workspace + "\n" + address + "\n\nskip\nyes\n"
+		r := Runner{In: strings.NewReader(input), Out: io.Discard, Err: io.Discard, LookupEnv: lookup}
+		if err := r.Run(context.Background(), append(args, "setup")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup("127.0.0.1:8236")
+	if _, profile, err := config.ProfileLookup(lookup); err != nil || profile == nil || profile.Address != "127.0.0.1:8236" {
+		t.Fatalf("profile = %+v, %v", profile, err)
+	}
+	// Both ways to name another profile leave the default one alone.
+	setup("127.0.0.1:8237", "--config", filepath.Join(home, "flag.json"))
+	env[config.EnvConfigFile] = filepath.Join(home, "variable.json")
+	setup("127.0.0.1:8238")
+	delete(env, config.EnvConfigFile)
+	for path, want := range map[string]string{"flag.json": "127.0.0.1:8237", "variable.json": "127.0.0.1:8238"} {
+		if profile, err := config.ReadProfile(filepath.Join(home, path)); err != nil || profile.Address != want {
+			t.Errorf("%s: %+v, %v", path, profile, err)
+		}
+	}
+	if _, profile, err := config.ProfileLookup(lookup); err != nil || profile == nil || profile.Address != "127.0.0.1:8236" {
+		t.Errorf("default profile = %+v, %v", profile, err)
+	}
+}

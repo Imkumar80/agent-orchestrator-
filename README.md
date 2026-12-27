@@ -182,7 +182,7 @@ go build -o agent-orchestrator ./cmd/orchestrator
 ./agent-orchestrator start
 ```
 
-`setup` asks for a workspace, address, database and providers, and saves a profile after you confirm. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
+`setup` asks for a workspace, address, database and providers. The workspace must contain the repositories that you want to work in; its default is the current folder. At `Provider`, type `codex`: pressing Enter skips it, and the server does not start without an agent. Type `yes` at the end to save. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
 
 To run only the server, use `./agent-orchestrator serve`, then open the dashboard from another terminal with `./agent-orchestrator tui`. This also works without `setup`, using defaults and [environment variables](#configuration).
 
@@ -213,7 +213,7 @@ Read the diff, then merge it with the task ID that `run` printed:
 agent-orchestrator accept TASK_ID
 ```
 
-`accept` commits the agent's work, merges it into your current branch, and removes the worktree and its branch. It never pushes. It refuses runs that did not pass unless you add `--force`, and stops if you have uncommitted changes to tracked files, if the worktree has unstaged edits, or if the merge conflicts.
+`accept` commits the agent's work, merges it into your current branch, and removes the worktree and its branch. It never pushes. It refuses runs that did not pass unless you add `--force`, and stops if you have uncommitted changes to tracked files, if you have an unfinished merge of your own, if the worktree has unstaged edits, if another `accept` is running in the repository, or if the merge conflicts.
 
 **The test command is not sandboxed.** It runs the agent's code with your permissions. A pass means only that the command succeeded, so read the diff, especially changes to tests.
 
@@ -434,12 +434,12 @@ Environment variables override the `setup` profile. The server does not load `.e
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Listen address |
-| `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server that the CLI uses; `--server URL` overrides it |
+| `ORCHESTRATOR_SERVER_URL` | The `setup` profile's address, or `http://127.0.0.1:8080` | Server that the CLI uses; `--server URL` overrides it |
 | `ORCHESTRATOR_API_TOKEN` | Empty | At least 32 characters. When set, every request except `/health` needs it. Required for a non-loopback address |
 | `ORCHESTRATOR_WORKSPACE` | Empty | Tasks may start only inside this directory or in `run` worktrees. Empty allows any directory |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | Database path. Keep it on a local disk |
 | `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated agent names. Names other than `codex` need an ACP definition |
-| `ORCHESTRATOR_ACP_CONFIG` | Empty | [ACP agent definitions](docs/provider-expansion/acp-runtime-configuration.md) as JSON. A definition named `codex` replaces the built-in adapter |
+| `ORCHESTRATOR_ACP_CONFIG` | Not set | [ACP agent definitions](docs/provider-expansion/acp-runtime-configuration.md) as JSON. A definition named `codex` replaces the built-in adapter |
 | `ORCHESTRATOR_AGENT_ENV` | Empty | Secret-looking variables that agents may see, by name |
 | `ORCHESTRATOR_MAX_ACTIVE_TASKS` | `32` | Sessions that may run at once |
 | `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message, from 64 KiB to 64 MiB. A longer one fails the task |
@@ -482,7 +482,9 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
 | Problem | What to do |
 | --- | --- |
 | `doctor` cannot connect | Start the server. If you changed its address, set `ORCHESTRATOR_SERVER_URL` to match |
-| Codex is unavailable or a task does not start | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
+| `no agent is enabled` | Run `setup` again and type `codex` at `Provider` |
+| The port is already in use | Run `setup` again and choose another port |
+| Codex is unavailable, or a task does not start or fails with `401` | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
 | Codex says that the model is not supported | Pass a model that your account can use, with `--model` or `CODEX_MODEL` |
 | An ACP agent fails or changes nothing | See [ACP troubleshooting](docs/provider-expansion/real-acp.md#troubleshooting) |
 | Events are missing | They are not replayed. Use `session get` for the saved state |

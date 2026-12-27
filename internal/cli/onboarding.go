@@ -35,7 +35,7 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 	}
 	if path == "" {
 		var err error
-		path, err = config.DefaultProfilePath()
+		path, err = config.DefaultProfilePath(r.LookupEnv)
 		if err != nil {
 			return err
 		}
@@ -98,6 +98,9 @@ func (r Runner) setup(ctx context.Context, args []string) error {
 	}
 	p.Database, err = filepath.Abs(p.Database)
 	if err != nil {
+		return err
+	}
+	if err := p.Validate(); err != nil {
 		return err
 	}
 	for {
@@ -297,7 +300,7 @@ func (r Runner) start(ctx context.Context, c *client.Client, url string, args []
 	}
 	// Bind preflight diagnoses port conflicts; app still owns the actual listener and DB lease.
 	if url != "http://"+cfg.HTTPAddress {
-		return errors.New("start endpoint does not match configured daemon address")
+		return fmt.Errorf("start would check %s, but its server would listen on %s; set ORCHESTRATOR_SERVER_URL=http://%s", url, cfg.HTTPAddress, cfg.HTTPAddress)
 	}
 	l, err := net.Listen("tcp", cfg.HTTPAddress)
 	if err != nil {
