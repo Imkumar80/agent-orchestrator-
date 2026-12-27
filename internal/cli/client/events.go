@@ -8,7 +8,25 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"io"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 )
+
+// TerminalSafe escapes the characters in JSON text that can control a terminal or
+// reorder its text. JSON encoding already escapes those below U+007F.
+func TerminalSafe(payload []byte) string {
+	var text strings.Builder
+	for _, r := range string(payload) {
+		if r < 0x7f || !unicode.In(r, unicode.Cc, unicode.Cf) {
+			text.WriteRune(r)
+			continue
+		}
+		for _, unit := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&text, `\u%04x`, unit)
+		}
+	}
+	return text.String()
+}
 
 func readSSE(ctx context.Context, body io.Reader, consume func(Event) error) error {
 	scanner := bufio.NewScanner(body)

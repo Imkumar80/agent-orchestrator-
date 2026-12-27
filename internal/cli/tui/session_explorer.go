@@ -635,7 +635,7 @@ func eventPayloadText(payload json.RawMessage) string {
 	if json.Compact(&compact, payload) == nil {
 		payload = compact.Bytes()
 	}
-	text := string(payload)
+	text := client.TerminalSafe(payload)
 	runes := []rune(text)
 	if len(runes) > maxPayloadRunes {
 		text = string(runes[:maxPayloadRunes]) + "…"

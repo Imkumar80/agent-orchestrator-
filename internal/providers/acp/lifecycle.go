@@ -490,7 +490,7 @@ func (p *Provider) consume(r *execution) {
 				r.fail(err)
 				continue
 			}
-			payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": update.Kind, "data": sanitize(value)})
+			payload, _ := json.Marshal(map[string]any{"stream": "stdout", "kind": update.Kind, "data": sanitizeUpdate(update.Kind, value)})
 			payload = providers.BoundOutput("stdout", update.Kind, payload)
 			if err := p.publish(r, "provider.output", payload, false); err != nil {
 				r.fail(err)
@@ -526,6 +526,44 @@ func (p *Provider) publish(r *execution, kind domain.AgentEventType, payload []b
 		return failure("event_publication_failed", err)
 	}
 	return nil
+}
+
+// maxTerminalBytes bounds the command output in one update. JSON can need six bytes for
+// one, so this still leaves room for the other fields in an event.
+const maxTerminalBytes = 128 << 10
+
+// sanitizeUpdate removes private fields from an update. codex-acp sends command output
+// and exit codes only in the _meta of its tool call updates, so exactly those fields are
+// copied back, with long output shortened.
+func sanitizeUpdate(kind string, value any) any {
+	update, _ := value.(map[string]any)
+	meta, _ := update["_meta"].(map[string]any)
+	value = sanitize(value)
+	if kind != "tool_call_update" {
+		return value
+	}
+	kept := map[string]any{}
+	output, _ := meta["terminal_output_delta"].(map[string]any)
+	data, isText := output["data"].(string)
+	if id, ok := output["terminal_id"].(string); ok && isText {
+		delta := map[string]any{"data": data, "terminal_id": id}
+		if left := len(data) - maxTerminalBytes; left > 0 {
+			// Keep the start and more of the end, where failures usually are.
+			head := maxTerminalBytes / 3
+			delta["data"] = strings.ToValidUTF8(data[:head], "") + fmt.Sprintf("\n[... %d bytes left out ...]\n", left) + strings.ToValidUTF8(data[head+left:], "")
+			delta["truncated"] = true
+		}
+		kept["terminal_output_delta"] = delta
+	}
+	exit, _ := meta["terminal_exit"].(map[string]any)
+	code, isNumber := exit["exit_code"].(json.Number)
+	if id, ok := exit["terminal_id"].(string); ok && isNumber {
+		kept["terminal_exit"] = map[string]any{"exit_code": code, "terminal_id": id}
+	}
+	if len(kept) > 0 {
+		update["_meta"] = kept
+	}
+	return value
 }
 
 func sanitize(value any) any {

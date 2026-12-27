@@ -330,7 +330,7 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 			if stamp.IsZero() {
 				stamp = time.Now()
 			}
-			payload := strings.TrimSpace(string(event.Payload))
+			payload := strings.TrimSpace(client.TerminalSafe(event.Payload))
 			if payload != "" && payload != "null" {
 				fmt.Fprintf(r.Out, "[%s] %s %s\n", stamp.Local().Format("15:04:05"), event.Type, payload)
 			} else {
