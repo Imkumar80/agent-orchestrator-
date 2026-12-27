@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
@@ -632,8 +633,17 @@ func withReason(message string, err error) string {
 var secretValue = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;]+|\b(?:sk|gh[a-z]|github_pat|xox[a-z]|AKIA)[-_]?[A-Za-z0-9_-]{12,}`)
 
 func boundedFailureReason(reason string) string {
-	reason = secretValue.ReplaceAllString(reason, "${1}[redacted]")
 	reason = strings.ToValidUTF8(reason, "�")
+	// Agent text must not control the terminal. Such a character can also split a
+	// secret or separate it from the word before, so redact before and after.
+	reason = secretValue.ReplaceAllString(reason, "${1}[redacted]")
+	reason = strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, reason)
+	reason = secretValue.ReplaceAllString(reason, "${1}[redacted]")
 	reason = strings.TrimSpace(reason)
 	runes := []rune(reason)
 	if len(runes) > 500 {

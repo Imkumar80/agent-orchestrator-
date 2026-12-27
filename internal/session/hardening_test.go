@@ -26,3 +26,21 @@ func TestFailureReasonsAreRedactedAndBounded(t *testing.T) {
 		t.Errorf("reason has %d bytes", len(got))
 	}
 }
+
+func TestFailureReasonsCannotControlTheTerminal(t *testing.T) {
+	got := boundedFailureReason("\x1b[2Jline 1\r\nline 2\tnaïve \u009b31m\u202e to\x1bken=zzz-secret pass\u200bword: yyy-secret")
+	if want := "[2Jline 1\nline 2\tnaïve 31m token=[redacted] password: [redacted]"; got != want {
+		t.Errorf("reason = %+q, want %+q", got, want)
+	}
+	// Dropping the character must not join a key to the word before it.
+	for _, separator := range []string{"\r", "\a", "\u200b", "\u0085"} {
+		if got := boundedFailureReason("checking key" + separator + "sk-abcdefghijklmnop1234"); got != "checking key[redacted]" {
+			t.Errorf("%+q: reason = %+q", separator, got)
+		}
+	}
+	for _, reason := range []string{"token=[redacted]", "Authorization: Bearer [redacted]", "used [redacted] twice"} {
+		if got := boundedFailureReason(reason); got != reason {
+			t.Errorf("%q became %q", reason, got)
+		}
+	}
+}

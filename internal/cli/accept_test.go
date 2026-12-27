@@ -128,6 +128,9 @@ func TestAcceptRefusesWithoutChangingAnything(t *testing.T) {
 			if mustGit(t, repo, "rev-parse", "HEAD") != head || mustGit(t, repo, "status", "--porcelain") != status {
 				t.Error("the caller's checkout changed")
 			}
+			if merge, err := git(context.Background(), repo, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+				t.Errorf("an unfinished merge of %s was left behind", merge)
+			}
 			if after, _ := os.ReadFile(filepath.Join(repo, "code.txt")); string(after) != string(before) {
 				t.Errorf("code.txt changed from %q to %q", before, after)
 			}
@@ -135,6 +138,51 @@ func TestAcceptRefusesWithoutChangingAnything(t *testing.T) {
 				t.Errorf("the run's work changed: %q, %v", kept, err)
 			}
 		})
+	}
+}
+
+func TestAcceptLeavesTheUsersMergeAlone(t *testing.T) {
+	repo, worktree := acceptFixture(t, true)
+	// The user's branches conflict in mine.txt. Keeping their own version
+	// resolves that, and leaves a merge that `git status --porcelain` hides.
+	main := mustGit(t, repo, "symbolic-ref", "--short", "HEAD")
+	mustGit(t, repo, "checkout", "-qb", "topic")
+	writeFile(t, filepath.Join(repo, "mine.txt"), "topic")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-qm", "topic")
+	mustGit(t, repo, "checkout", "-q", main)
+	writeFile(t, filepath.Join(repo, "mine.txt"), "main")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-qm", "main")
+	if _, err := git(context.Background(), repo, "merge", "topic"); err == nil {
+		t.Fatal("the user's merge did not conflict")
+	}
+	refused := func(state string) {
+		t.Helper()
+		merge, work := mustGit(t, repo, "rev-parse", "MERGE_HEAD"), mustGit(t, worktree, "rev-parse", "HEAD")
+		if _, err := runAccept(repo, acceptID); err == nil || !strings.Contains(err.Error(), "finish or abort your own merge first") {
+			t.Errorf("%s: error = %v", state, err)
+		}
+		if after, err := git(context.Background(), repo, "rev-parse", "-q", "--verify", "MERGE_HEAD"); after != merge {
+			t.Fatalf("%s: the user's merge changed from %s to %q, %v", state, merge, after, err)
+		}
+		if after := mustGit(t, worktree, "rev-parse", "HEAD"); after != work {
+			t.Errorf("%s: the run's work was committed", state)
+		}
+	}
+	refused("conflict")
+	writeFile(t, filepath.Join(repo, "mine.txt"), "main")
+	mustGit(t, repo, "add", "-A")
+	if status := mustGit(t, repo, "status", "--porcelain"); status != "" {
+		t.Fatalf("status = %q, so this test would prove nothing", status)
+	}
+	refused("resolved")
+	mustGit(t, repo, "commit", "-qm", "merge topic")
+	if _, err := runAccept(repo, acceptID); err != nil {
+		t.Fatalf("after the merge: %v", err)
+	}
+	if log := mustGit(t, repo, "log", "--format=%s"); !strings.Contains(log, "merge topic") || !strings.Contains(log, "Fix the code") {
+		t.Errorf("log = %s", log)
 	}
 }
 
