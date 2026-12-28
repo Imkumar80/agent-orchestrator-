@@ -74,6 +74,8 @@ func (h *Handler) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/memories/{memory_id}", h.deleteMemory)
 	mux.HandleFunc("POST /api/v1/sessions/{session_id}/cancel", h.cancelSession)
 	mux.HandleFunc("GET /api/v1/sessions/{session_id}/events", h.streamEvents)
+	mux.HandleFunc("GET /api/v1/sessions/{session_id}/bookmarks", h.listBookmarks)
+	mux.HandleFunc("GET /api/v1/sessions/{session_id}/bookmarks/{bookmark_id}", h.getBookmark)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "The requested endpoint was not found.")
 	})

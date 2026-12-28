@@ -1,0 +1,15 @@
+{
+  "name": "rcm-mock-v1",
+  "seeds": [1, 2, 3, 4, 5],
+  "tasks": [
+    {"id": "recall_stable",    "file_bytes": 3000, "branches": 4, "files_per_branch": 3, "main_reads": 6, "questions": 6, "note_facts": false, "ephemeral": false, "keep_turns": 4, "restart_before_qa": true},
+    {"id": "recall_ephemeral", "file_bytes": 3000, "branches": 4, "files_per_branch": 3, "main_reads": 6, "questions": 6, "note_facts": false, "ephemeral": true,  "keep_turns": 4, "restart_before_qa": true},
+    {"id": "notes_distilled",  "file_bytes": 3000, "branches": 4, "files_per_branch": 3, "main_reads": 6, "questions": 6, "note_facts": true,  "ephemeral": false, "keep_turns": 4, "restart_before_qa": true}
+  ],
+  "conditions": [
+    {"name": "A_baseline",         "compaction": "none",     "recall": "reread", "min_bytes": 512},
+    {"name": "B_bookmark_load",    "compaction": "bookmark", "recall": "load",   "min_bytes": 512},
+    {"name": "B2_bookmark_reread", "compaction": "bookmark", "recall": "reread", "min_bytes": 512},
+    {"name": "C_truncate_standin", "compaction": "truncate", "recall": "reread", "min_bytes": 512, "keep_head_pc": 25}
+  ]
+}

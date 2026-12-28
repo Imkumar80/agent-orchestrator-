@@ -56,3 +56,22 @@ func TestLoadFromLookupRejectsInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestRCMIsOffByDefaultAndParsesSettings(t *testing.T) {
+	load := func(env map[string]string) (Config, error) {
+		return LoadFromLookup(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	}
+	c, err := load(nil)
+	if err != nil || c.RCMEnabled || c.RCMMinBytes != 0 {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	c, err = load(map[string]string{EnvRCMEnabled: "true", EnvRCMMinBytes: "256"})
+	if err != nil || !c.RCMEnabled || c.RCMMinBytes != 256 {
+		t.Fatalf("set: %+v %v", c, err)
+	}
+	for _, env := range []map[string]string{{EnvRCMEnabled: "maybe"}, {EnvRCMMinBytes: "0"}, {EnvRCMMinBytes: "x"}} {
+		if _, err := load(env); err == nil {
+			t.Fatalf("accepted %v", env)
+		}
+	}
+}
