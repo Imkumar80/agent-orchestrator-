@@ -17,9 +17,11 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/events"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/orchestrator"
+	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers/readiness"
+	"github.com/Imkumar80/agent-orchestrator-/internal/rcm"
 	"github.com/Imkumar80/agent-orchestrator-/internal/recovery"
 	"github.com/Imkumar80/agent-orchestrator-/internal/session"
 	"github.com/Imkumar80/agent-orchestrator-/internal/storage/sqlite"
@@ -97,9 +99,23 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 		_ = repository.Close()
 		return fmt.Errorf("create event broker: %w", err)
 	}
+	// Experimental RCM: off unless ORCHESTRATOR_RCM_ENABLED is true. When off the
+	// providers receive the broker itself, exactly as before.
+	var providerEvents ports.EventPublisher = broker
+	rcmManager, err := rcm.NewManager(repository, rcm.Config{Enabled: cfg.RCMEnabled, MinBytes: cfg.RCMMinBytes}, nil)
+	if err != nil {
+		_ = broker.Shutdown()
+		stopLease()
+		_ = repository.ReleaseStartupLease(context.Background(), owner)
+		_ = repository.Close()
+		return fmt.Errorf("create RCM manager: %w", err)
+	}
+	if rcmManager.Enabled() {
+		providerEvents = &rcm.CapturingPublisher{EventPublisher: broker, Manager: rcmManager}
+	}
 	registry := providers.NewRegistry()
 	for _, providerName := range cfg.EnabledProviders {
-		provider, err := configuredProvider(cfg, providerName, broker)
+		provider, err := configuredProvider(cfg, providerName, providerEvents)
 		if err != nil {
 			_ = broker.Shutdown()
 			stopLease()
@@ -175,6 +191,7 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	server, err := api.NewServer(api.Config{Address: cfg.HTTPAddress, Logger: logger, Token: cfg.APIToken}, api.Dependencies{
 		Coordinator: coordinator, Sessions: tracked, Events: broker, ExecutionContext: executionCtx, Providers: registry,
 		Memories:         memoryManager,
+		Bookmarks:        rcmManager,
 		Diagnostics:      &readiness.Service{Config: cfg, DatabaseCheck: repository.Check},
 		InspectWorkspace: func(path string) (workspace.Result, error) { return workspace.Inspect(cfg.Workspace, path) },
 		ResolveWorkspace: taskDirectories(cfg, logger),

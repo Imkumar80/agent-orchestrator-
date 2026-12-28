@@ -72,7 +72,9 @@ type Dependencies struct {
 	ExecutionContext context.Context
 	Providers        ProviderCatalog
 	Memories         MemoryManager
-	Diagnostics      interface {
+	// Bookmarks serves experimental RCM bookmarks. Nil or disabled answers 404.
+	Bookmarks   BookmarkReader
+	Diagnostics interface {
 		Report(context.Context, bool) readiness.Report
 		ModelVerified(domain.AgentProvider)
 	}

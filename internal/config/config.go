@@ -24,6 +24,8 @@ const (
 	EnvMemoryEnabled             = "ORCHESTRATOR_MEMORY_ENABLED"
 	EnvMemoryContextBytes        = "ORCHESTRATOR_MEMORY_CONTEXT_MAX_BYTES"
 	EnvAPIToken                  = "ORCHESTRATOR_API_TOKEN"
+	EnvRCMEnabled                = "ORCHESTRATOR_RCM_ENABLED"
+	EnvRCMMinBytes               = "ORCHESTRATOR_RCM_MIN_BYTES"
 	EnvMaxActiveTasks            = "ORCHESTRATOR_MAX_ACTIVE_TASKS"
 	EnvMaxMessageBytes           = "ORCHESTRATOR_MAX_MESSAGE_BYTES"
 	EnvAgentEnvironment          = "ORCHESTRATOR_AGENT_ENV"
@@ -47,6 +49,8 @@ type Config struct {
 	GracefulShutdown      time.Duration
 	MemoryEnabled         bool
 	MemoryContextMaxBytes int
+	RCMEnabled            bool // Experimental; off by default.
+	RCMMinBytes           int  // 0 means the package default.
 	ACP                   *ACPProcess
 	ACPProviders          []ACPProcess
 	Workspace             string
@@ -180,6 +184,20 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s must be a positive integer", EnvMemoryContextBytes)
 		}
 		config.MemoryContextMaxBytes = limit
+	}
+	if value, ok := lookup(EnvRCMEnabled); ok {
+		enabled, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil {
+			return Config{}, fmt.Errorf("%s must be true or false", EnvRCMEnabled)
+		}
+		config.RCMEnabled = enabled
+	}
+	if value, ok := lookup(EnvRCMMinBytes); ok {
+		limit, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || limit <= 0 {
+			return Config{}, fmt.Errorf("%s must be a positive integer", EnvRCMMinBytes)
+		}
+		config.RCMMinBytes = limit
 	}
 	if raw, present := lookup(EnvACPConfig); present {
 		parsed, err := parseACPDefinitions(raw, config.EnabledProviders)
