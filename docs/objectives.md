@@ -37,6 +37,7 @@ Ctrl+C stops the agents and keeps the work; `objective resume` continues it.
 | `--repairs N` | Repair tasks after a failed final test (default 1) |
 | `--budget TOKENS` | Pause once this many tokens are used in total, planning included |
 | `--test-timeout D` | Limit for each test run (default `30m`) |
+| `--agent-timeout D` | Stop an agent that works on one task for this long, and use up one attempt (default `30m`) |
 
 ## Plans
 

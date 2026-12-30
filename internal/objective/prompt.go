@@ -1,7 +1,9 @@
 package objective
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
@@ -59,17 +62,36 @@ func takeAnswer(dir, name string) ([]byte, error) {
 	if err == nil && len(data) > maxAnswerBytes {
 		err = fmt.Errorf("%s is larger than %d bytes", name, maxAnswerBytes)
 	}
-	return data, errors.Join(err, os.Remove(file))
+	return plainText(data), errors.Join(err, os.Remove(file))
 }
 
-func readReport(dir string) report {
+// plainText returns UTF-8 without a byte order mark. Windows PowerShell, which
+// agents use to write files, adds one or writes UTF-16.
+func plainText(data []byte) []byte {
+	if rest, ok := bytes.CutPrefix(data, []byte("\xff\xfe")); ok {
+		units := make([]uint16, len(rest)/2)
+		for i := range units {
+			units[i] = binary.LittleEndian.Uint16(rest[2*i:])
+		}
+		return []byte(string(utf16.Decode(units)))
+	}
+	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+}
+
+// readReport returns an empty report and the reason if there is no usable one.
+func readReport(dir string) (report, error) {
 	var r report
 	data, err := takeAnswer(dir, reportFile)
-	if err != nil || json.Unmarshal(data, &r) != nil {
-		return report{}
+	if err == nil && data == nil {
+		err = errors.New("the agent wrote none")
+	} else if err == nil {
+		err = json.Unmarshal(data, &r)
+	}
+	if err != nil {
+		return report{}, err
 	}
 	r.Summary, r.Reason = clip(redact.Error(r.Summary), maxSummary), clip(redact.Error(r.Reason), maxSummary)
-	return r
+	return r, nil
 }
 
 // clip keeps the start and the end, where test failures usually are.
@@ -128,7 +150,7 @@ func (o *Objective) prompt(t *Task) string {
 	return b.String()
 }
 
-func (o *Objective) planPrompt(ctx context.Context, dir, reason, problem string) string {
+func (o *Objective) planPrompt(ctx context.Context, dir, reason, problem, rejected string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plan the following engineering objective for a team of coding agents. Read the code in the current directory first. Do not implement anything.\n\nObjective:\n%s\n", o.Description)
 	if listing, err := git(ctx, dir, "ls-files"); err == nil {
@@ -153,7 +175,7 @@ func (o *Objective) planPrompt(ctx context.Context, dir, reason, problem string)
 	fmt.Fprintf(&b, `
 Write the plan to the file %s in the current directory, as JSON:
 {"tasks": [{
-  "id": "short-lowercase-name",
+  "id": "short-lowercase-name-of-at-most-30-characters",
   "objective": "one sentence",
   "description": "what the agent needs to know, including exact names, signatures and formats that other tasks rely on",
   "depends_on": ["id of a task that must be finished first"],
@@ -173,6 +195,9 @@ Rules:
 `, planFile, strings.Join(names, ", "), maxTasks, quoted(o.Test))
 	if problem != "" {
 		fmt.Fprintf(&b, "\nYour last answer could not be used: %s\n", problem)
+		if rejected != "" {
+			fmt.Fprintf(&b, "This was it. Correct it instead of starting again:\n%s\n", rejected)
+		}
 	}
 	return b.String()
 }

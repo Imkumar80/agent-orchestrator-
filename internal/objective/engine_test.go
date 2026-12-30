@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
@@ -597,6 +598,24 @@ func TestStoppingAndCancelling(t *testing.T) {
 	}
 }
 
+func TestAgentThatTakesTooLongIsReplacedByANewAttempt(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, `{"tasks":[{"id":"a","objective":"a"}]}`, func(ctx context.Context, _ string, attempt int, r Request) Result {
+		write(t, r.Dir, "a", fmt.Sprint(attempt))
+		if attempt == 1 {
+			<-ctx.Done()
+			return Result{Outcome: "interrupted", Stopped: true}
+		}
+		return Result{}
+	})
+	f.o.AgentTimeout = 2 * time.Second
+	f.run(Verified)
+	f.has("a", "2")
+	if second := f.agents.prompts("a")[1]; !strings.Contains(second, "ran out of time") {
+		t.Errorf("prompt = %s", second)
+	}
+}
+
 func TestStoppingBeforeAnythingStarted(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, `{"tasks":[{"id":"a","objective":"a"}]}`, func(_ context.Context, _ string, _ int, r Request) Result {
@@ -659,7 +678,7 @@ func TestPlannerGetsOneCorrection(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expect(AwaitingApproval)
-	if !strings.Contains(f.agents.requests[1].Prompt, "sets a command to run") {
+	if second := f.agents.requests[1].Prompt; !strings.Contains(second, "sets a command to run") || !strings.Contains(second, `"id":"a"`) {
 		t.Error("the planner was not told what was wrong")
 	}
 	f = newFixture(t, "", func(context.Context, string, int, Request) Result { return Result{} })
@@ -669,6 +688,24 @@ func TestPlannerGetsOneCorrection(t *testing.T) {
 	f.expect(Paused)
 	if len(f.agents.requests) != 2 {
 		t.Errorf("%d planning attempts", len(f.agents.requests))
+	}
+}
+
+func TestReportsWrittenByPowerShellAreRead(t *testing.T) {
+	text := `{"status":"blocked","reason":"naïve"}`
+	wide := "\xff\xfe"
+	for _, unit := range utf16.Encode([]rune(text)) {
+		wide += string([]byte{byte(unit), byte(unit >> 8)})
+	}
+	for name, content := range map[string]string{"UTF-8": text, "marked UTF-8": "\xef\xbb\xbf" + text, "UTF-16": wide} {
+		dir := t.TempDir()
+		write(t, dir, reportFile, content)
+		if r, err := readReport(dir); err != nil || r.Status != "blocked" || r.Reason != "naïve" {
+			t.Errorf("%s: report = %+v, %v", name, r, err)
+		}
+	}
+	if _, err := readReport(t.TempDir()); err == nil {
+		t.Error("a missing report was not noticed")
 	}
 }
 
@@ -688,7 +725,7 @@ func TestLinkedAnswerIsNotFollowed(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(dir, reportFile)); err != nil {
 		t.Skip("links are not available:", err)
 	}
-	if got := readReport(dir); got != (report{}) {
+	if got, _ := readReport(dir); got != (report{}) {
 		t.Errorf("a link was followed: %+v", got)
 	}
 	if _, err := os.Stat(secret); err != nil {

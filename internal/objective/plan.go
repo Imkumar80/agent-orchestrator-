@@ -40,6 +40,11 @@ func ParsePlan(data []byte, agents []domain.AgentProvider, done, used []string, 
 	ids := map[string]bool{}
 	for i := range plan.Tasks {
 		t := &plan.Tasks[i]
+		// Agents like "low_stock". That is no reason to pay for a new plan.
+		t.ID = plainID(t.ID)
+		for j, dependency := range t.DependsOn {
+			t.DependsOn[j] = plainID(dependency)
+		}
 		if len(t.ID) > 30 || !taskID.MatchString(t.ID) {
 			return invalid("task ID %.40q must be at most 30 lowercase letters, digits and single dashes", t.ID)
 		}
@@ -88,6 +93,10 @@ func ParsePlan(data []byte, agents []domain.AgentProvider, done, used []string, 
 		return invalid("the dependencies of %q form a loop", cycle)
 	}
 	return plan, nil
+}
+
+func plainID(id string) string {
+	return strings.NewReplacer("_", "-", " ", "-").Replace(strings.ToLower(strings.TrimSpace(id)))
 }
 
 // ownedPath checks a path inside the repository. A directory keeps its final "/".

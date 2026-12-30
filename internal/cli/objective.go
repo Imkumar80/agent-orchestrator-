@@ -38,7 +38,7 @@ const objectiveUsage = `usage: agent-orchestrator objective <command>
 
 TEST_COMMAND runs the agents' code with your own permissions, outside any sandbox.`
 
-const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--test-timeout DURATION] -- TEST_COMMAND [ARGS...]"
+const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--test-timeout DURATION] [--agent-timeout DURATION] -- TEST_COMMAND [ARGS...]"
 
 func objectiveFolder() (string, error) {
 	cache, err := os.UserCacheDir()
@@ -223,6 +223,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	yes := fs.Bool("yes", false, "run the first plan without asking; revised plans still need approval")
 	repo := fs.String("repo", ".", "git repository")
 	testTimeout := fs.Duration("test-timeout", 30*time.Minute, "stop the test command after this long (0: no limit)")
+	agentTimeout := fs.Duration("agent-timeout", 30*time.Minute, "stop an agent that works on one task for this long (0: no limit)")
 	var options objective.Options
 	fs.IntVar(&options.Parallel, "parallel", 3, "maximum agents at the same time")
 	fs.IntVar(&options.Attempts, "attempts", 3, "maximum attempts for each task")
@@ -238,7 +239,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	if strings.TrimSpace(*description) == "" || fs.NArg() == 0 {
 		return errors.New(objectiveStartUsage)
 	}
-	if options.Parallel < 1 || options.Attempts < 1 || options.Replans < 0 || options.Repairs < 0 || options.Budget < 0 || *testTimeout < 0 {
+	if options.Parallel < 1 || options.Attempts < 1 || options.Replans < 0 || options.Repairs < 0 || options.Budget < 0 || *testTimeout < 0 || *agentTimeout < 0 {
 		return errors.New("--parallel and --attempts must be at least 1; the other limits must not be negative")
 	}
 	var names []domain.AgentProvider
@@ -296,7 +297,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	defer lock.Close()
 	o := &objective.Objective{
 		ID: id, Description: *description, Repository: root, Base: base, Head: base, Worktrees: worktrees, Agents: names,
-		Test: fs.Args(), TestTimeout: *testTimeout, Options: options, Status: objective.Planning, CreatedAt: time.Now().UTC(),
+		Test: fs.Args(), TestTimeout: *testTimeout, AgentTimeout: *agentTimeout, Options: options, Status: objective.Planning, CreatedAt: time.Now().UTC(),
 	}
 	created := objective.Event{Time: o.CreatedAt, Kind: objective.KindHuman, Message: "created the objective"}
 	if err := store.Save(ctx, o, created); err != nil {

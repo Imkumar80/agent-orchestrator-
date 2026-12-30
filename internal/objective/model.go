@@ -125,12 +125,14 @@ type Objective struct {
 	Agents      []domain.AgentProvider `json:"agents"`
 	Test        []string               `json:"test_command"`
 	TestTimeout time.Duration          `json:"test_timeout_ns"`
-	Options     Options                `json:"options"`
-	Status      Status                 `json:"status"`
-	Reason      string                 `json:"reason,omitempty"`
-	Tasks       []*Task                `json:"tasks,omitempty"`
-	Planning    []Attempt              `json:"planning_attempts,omitempty"`
-	Replans     int                    `json:"replans"`
+	// AgentTimeout stops one agent execution; 0 means no limit.
+	AgentTimeout time.Duration `json:"agent_timeout_ns,omitempty"`
+	Options      Options       `json:"options"`
+	Status       Status        `json:"status"`
+	Reason       string        `json:"reason,omitempty"`
+	Tasks        []*Task       `json:"tasks,omitempty"`
+	Planning     []Attempt     `json:"planning_attempts,omitempty"`
+	Replans      int           `json:"replans"`
 	// Revise says why the plan must be revised before anything else runs.
 	Revise  string `json:"revise,omitempty"`
 	Repairs int    `json:"repairs"`

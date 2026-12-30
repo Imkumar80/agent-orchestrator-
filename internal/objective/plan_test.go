@@ -52,6 +52,16 @@ func TestParsePlanFillsDefaultsAndLetsUsersChooseCommands(t *testing.T) {
 	}
 }
 
+func TestParsePlanAcceptsOtherSpellingsOfAnID(t *testing.T) {
+	plan, err := ParsePlan([]byte(`{"tasks":[{"id":"Low_Stock","objective":"o"},{"id":"docs","objective":"o","depends_on":["Low_Stock"]}]}`), twoAgents, nil, nil, true)
+	if err != nil || plan.Tasks[0].ID != "low-stock" || plan.Tasks[1].DependsOn[0] != "low-stock" {
+		t.Fatalf("plan = %+v, %v", plan, err)
+	}
+	if _, err := ParsePlan([]byte(`{"tasks":[{"id":"a_b","objective":"o"},{"id":"a-b","objective":"o"}]}`), twoAgents, nil, nil, true); err == nil {
+		t.Error("two spellings of one ID were accepted")
+	}
+}
+
 func TestOverlap(t *testing.T) {
 	for _, test := range []struct {
 		a, b string

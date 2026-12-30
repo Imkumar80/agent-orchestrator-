@@ -48,6 +48,8 @@ type Result struct {
 	// Stopped means that this program stopped the agent: ctx ended or Used said so.
 	Stopped bool
 	Err     error
+	// TimedOut is set by the engine: the stop came from the time limit.
+	TimedOut bool
 }
 
 // TestResult is the result of a test command. Err means that it did not finish,
@@ -386,6 +388,12 @@ func (e *Engine) attempt(ctx context.Context, t *Task, dir string) (bool, error)
 
 // run executes a's request and records the result in it.
 func (e *Engine) run(ctx context.Context, name string, a *Attempt, dir string) Result {
+	outside := ctx
+	if limit := e.o.AgentTimeout; limit > 0 {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, limit)
+		defer stop()
+	}
 	result := e.Agents.Run(ctx, Request{
 		TaskID: a.TaskID, Agent: a.Agent, Dir: dir, Prompt: a.Prompt, Continue: a.Continues, CreatedAt: a.StartedAt,
 		Started: func(id domain.SessionID) {
@@ -398,6 +406,7 @@ func (e *Engine) run(ctx context.Context, name string, a *Attempt, dir string) R
 			return e.overBudget()
 		},
 	})
+	result.TimedOut = result.Stopped && outside.Err() == nil && ctx.Err() != nil
 	tokens := "tokens not reported"
 	if result.Usage != nil {
 		tokens = fmt.Sprintf("%d tokens", result.Usage.Total())
@@ -434,6 +443,9 @@ func (e *Engine) execute(ctx context.Context, t *Task, a *Attempt, dir string) (
 			e.hold = "the server cannot be reached; start it and resume"
 		})
 		return false, false
+	case result.TimedOut && (result.Outcome == string(domain.SessionInterrupted) || result.Outcome == string(domain.SessionFailed)):
+		return false, e.reject(t, a, fmt.Sprintf("it was stopped after %s; --agent-timeout sets the limit", e.o.AgentTimeout),
+			"You ran out of time and were stopped. Check what is already in the directory and complete the task.")
 	case result.Stopped && (result.Outcome == string(domain.SessionInterrupted) || result.Outcome == string(domain.SessionFailed)):
 		e.change(say(t.ID, "stopped; its work is kept"), func() {
 			a.close("stopped by the orchestrator")
@@ -492,7 +504,10 @@ func (e *Engine) collect(ctx context.Context, t *Task, a *Attempt, dir string) (
 		return false, errors.Join(errors.New("the agent left its branch, so its work was not used"), err)
 	}
 	if !a.Staged {
-		said := readReport(dir)
+		said, err := readReport(dir)
+		if err != nil {
+			e.change(say(t.ID, "note: no usable report from %s: %v", a.Agent, err), nil)
+		}
 		if said.Status == "blocked" {
 			return false, e.blocked(t, a, said.Reason)
 		}
@@ -835,7 +850,7 @@ func (e *Engine) plan(ctx context.Context) error {
 		return nil
 	}
 	e.change(nil, func() { o.Status, o.Reason = Planning, o.Revise })
-	problem := ""
+	problem, rejected := "", ""
 	for range 2 {
 		n := len(o.Planning)
 		e.mu.Lock()
@@ -858,7 +873,7 @@ func (e *Engine) plan(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		next := Attempt{TaskID: id, Agent: o.Agents[0], StartedAt: time.Now().UTC(), Verification: "not_run", Integration: "not_run", Prompt: o.planPrompt(ctx, dir, o.Revise, problem)}
+		next := Attempt{TaskID: id, Agent: o.Agents[0], StartedAt: time.Now().UTC(), Verification: "not_run", Integration: "not_run", Prompt: o.planPrompt(ctx, dir, o.Revise, problem, rejected)}
 		e.change(say("", "asking %s for a plan", next.Agent), func() { o.Planning = append(o.Planning, next) })
 		a := &o.Planning[n]
 		result := e.run(ctx, "", a, dir)
@@ -867,6 +882,9 @@ func (e *Engine) plan(ctx context.Context) error {
 		}
 		if result.Outcome != string(domain.SessionCompleted) {
 			why := "the planner ended as " + result.Outcome
+			if result.TimedOut {
+				why += fmt.Sprintf(" after %s; --agent-timeout sets the limit", o.AgentTimeout)
+			}
 			if result.Err != nil {
 				why += ": " + result.Err.Error()
 			}
@@ -899,7 +917,7 @@ func (e *Engine) plan(ctx context.Context) error {
 			e.Adopt(o, plan)
 			return nil
 		}
-		problem = err.Error()
+		problem, rejected = err.Error(), clip(redact.Error(string(data)), maxDiffBytes)
 		e.change(say("", "the plan could not be used: %v", err), func() { a.close(redact.Error(problem)) })
 	}
 	return stop(Paused, problem+"; resume to plan again, or write a plan yourself and use --plan")
