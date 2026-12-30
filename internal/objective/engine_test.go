@@ -706,6 +706,34 @@ func TestAssignChangesOnlyWaitingTasksToAllowedAgents(t *testing.T) {
 	}
 }
 
+func TestVerifiedWorkCanBeExtendedOnRequest(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, `{"tasks":[{"id":"a","objective":"a","files":["a"]}]}`, func(_ context.Context, task string, _ int, r Request) Result {
+		if task == "plan" {
+			write(t, r.Dir, planFile, `{"tasks":[{"id":"b","objective":"b","files":["b"],"depends_on":["a"]}]}`)
+			return Result{}
+		}
+		write(t, r.Dir, task, task)
+		return Result{}
+	})
+	f.run(Verified)
+	first := f.o.VerifiedCommit
+	f.o.Ask("also handle two customers at once")
+	if err := f.engine.Plan(context.Background(), f.o); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(AwaitingApproval)
+	f.run(Verified)
+	f.has("a", "a")
+	f.has("b", "b")
+	if f.o.VerifiedCommit == first || len(f.agents.prompts("a")) != 1 {
+		t.Error("finished work was repeated, or the new work was not verified")
+	}
+	if !strings.Contains(f.agents.prompts("plan")[0], "two customers") || !strings.Contains(f.agents.prompts("b")[0], "two customers") {
+		t.Error("an agent was not told what the person asked for")
+	}
+}
+
 func TestPlannerCanSayThatItIsImpossible(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, "", func(_ context.Context, _ string, attempt int, r Request) Result {

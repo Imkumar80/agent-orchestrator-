@@ -121,10 +121,10 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 				fmt.Fprintln(r.Out, safe(line))
 			}
 		}
-		if names, err := git(ctx, o.Repository, "diff", "--name-only", o.Base, o.Head); err == nil {
+		if names, err := git(ctx, o.Repository, "diff", "--name-only", "--diff-filter=a", o.Base, o.Head); err == nil {
 			for _, name := range strings.Split(names, "\n") {
 				if testPath.MatchString(name) {
-					fmt.Fprintf(r.Out, "WARNING: a test file was changed: %s\n", safe(name))
+					fmt.Fprintf(r.Out, "WARNING: an existing test file was changed: %s\n", safe(name))
 				}
 			}
 		}

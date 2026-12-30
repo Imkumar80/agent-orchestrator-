@@ -206,18 +206,18 @@ type Metrics struct {
 func (o *Objective) Measure(events []Event) Metrics {
 	m := Metrics{Seconds: int(o.Worked.Seconds()), AgentTokens: map[string]int64{}}
 	m.Usage, m.UsageKnown = o.Usage()
-	count := func(attempts []Attempt) {
+	count := func(attempts []Attempt, planning bool) {
 		for i, a := range attempts {
 			if a.Usage == nil {
 				continue
 			}
 			m.AgentTokens[string(a.Agent)] += a.Usage.Total()
-			if i > 0 {
+			if i > 0 && !planning {
 				m.RetryTokens += a.Usage.Total()
 			}
 		}
 	}
-	count(o.Planning)
+	count(o.Planning, true)
 	for _, t := range o.Tasks {
 		if t.Status != TaskSuperseded {
 			m.Tasks++
@@ -228,7 +228,7 @@ func (o *Objective) Measure(events []Event) Metrics {
 		case TaskFailed:
 			m.Failed++
 		}
-		count(t.Attempts)
+		count(t.Attempts, false)
 		m.Attempts += len(t.Attempts)
 		m.Retries += max(0, len(t.Attempts)-1)
 		for _, a := range t.Attempts {

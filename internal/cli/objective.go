@@ -32,7 +32,8 @@ const objectiveUsage = `usage: agent-orchestrator objective <command>
   resume ID [--retry TASK] [--budget TOKENS]
                      Continue a stopped objective, or start failed tasks again
   replan ID --reason TEXT
-                     Ask for a new plan for the unfinished tasks
+                     Ask for a new plan for the unfinished tasks, or for changes
+                     to a verified result
   cancel ID          Stop it. Its work is kept
   accept ID          Merge the verified result into the current branch
   reject ID          Delete its worktrees and branches
@@ -174,7 +175,7 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		return r.objectiveAccept(ctx, store, o, human("accepted"))
 	}
 
-	if o.Status.Ended() || o.Status == objective.Verified {
+	if o.Status.Ended() || o.Status == objective.Verified && command != "replan" {
 		return fmt.Errorf("objective %s is %s", id, o.Status)
 	}
 	switch command {
@@ -197,7 +198,7 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		if strings.TrimSpace(reason) == "" {
 			return errors.New("--reason is required")
 		}
-		o.Revise = reason
+		o.Ask(reason)
 		if err := store.Save(ctx, o, human("asked for a new plan: "+reason)); err != nil {
 			return err
 		}
@@ -403,7 +404,7 @@ func (r Runner) objectiveResult(o *objective.Objective) error {
 		if err := appendRunRecord(filepath.Join(folder, "runs.jsonl"), record); err != nil {
 			return err
 		}
-		fmt.Fprintf(r.Out, "\nResult    VERIFIED, not merged\nTokens    %s\nTo review: git diff %.12s %s\nTo keep:   agent-orchestrator objective accept %s\nTo drop:   agent-orchestrator objective reject %s\n", tokensText(o), o.Base, o.Branch(), o.ID, o.ID)
+		fmt.Fprintf(r.Out, "\nResult    VERIFIED, not merged\nTokens    %s\nTo review: git diff %.12s %s\nTo keep:   agent-orchestrator objective accept %s\nTo change: agent-orchestrator objective replan %s --reason \"...\"\nTo drop:   agent-orchestrator objective reject %s\n", tokensText(o), o.Base, o.Branch(), o.ID, o.ID, o.ID)
 		return nil
 	default:
 		fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nDetails:   agent-orchestrator objective show %s\n", strings.ToUpper(string(o.Status)), tokensText(o), o.ID)

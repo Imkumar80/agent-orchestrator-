@@ -23,6 +23,9 @@ agent-orchestrator objective log OBJECTIVE_ID
 
 # 4. Review the diff it prints, then merge into your current branch.
 agent-orchestrator objective accept OBJECTIVE_ID
+
+# Or ask for changes. Finished tasks stay, and you approve the new plan.
+agent-orchestrator objective replan OBJECTIVE_ID --reason "Two checkouts at once must not oversell"
 ```
 
 Ctrl+C stops the agents and keeps the work; `objective resume` continues it.

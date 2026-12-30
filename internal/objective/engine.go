@@ -947,6 +947,13 @@ func (e *Engine) Adopt(o *Objective, plan Plan) {
 	})
 }
 
+// Ask adds what a person wants to the objective, so that every agent sees it,
+// and requires a new plan for it. Integrated work stays.
+func (o *Objective) Ask(request string) {
+	o.Description += "\n\nAdded later by the person who gave this objective:\n" + request
+	o.Revise = "The person asked for changes; see the end of the objective."
+}
+
 // Assign gives a task that has not started to another allowed agent.
 func (o *Objective) Assign(id string, agent domain.AgentProvider) error {
 	t := o.task(id)
