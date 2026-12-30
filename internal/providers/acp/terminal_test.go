@@ -1,11 +1,13 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runTerminalOutput returns the published data of every tool call update, and all
@@ -14,6 +16,8 @@ func runTerminalOutput(t *testing.T, text string, count int) ([]map[string]any, 
 	t.Helper()
 	p, out, request := fixture(t, "terminal-output", func(c *Config) {
 		healthy(c)
+		// Megabytes are slow with the race detector, and speed is not tested here.
+		c.EventTimeout, c.DrainTimeout, c.ShutdownTimeout = 10*time.Second, 10*time.Second, 10*time.Second
 		c.Environment["ORCH_ACP_SIZE"] = strconv.Itoa(count)
 		c.Environment["ORCH_ACP_TEXT"] = text
 	})
@@ -21,7 +25,9 @@ func runTerminalOutput(t *testing.T, text string, count int) ([]map[string]any, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Wait(bounded(t), ref); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := p.Wait(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
 	var updates []map[string]any
