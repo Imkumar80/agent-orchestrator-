@@ -216,12 +216,18 @@ func TestFileOfTheFirstVersionIsUpgraded(t *testing.T) {
 	if o, err := store.Load(ctx, f.o.ID); err != nil || o.Description != f.o.Description {
 		t.Errorf("objective = %+v, %v", o, err)
 	}
-	for range maxTraces + 5 {
+	// Filled in one step, because a thousand saves can take over a minute on a slow disk.
+	if _, err := store.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		INSERT INTO attempt_events (objective_id, attempt, time, kind, text) SELECT ?, 'a', '2026-01-01T00:00:00Z', 'tool', 'ls' FROM n`, maxTraces-1, f.o.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	for range 3 {
 		if err := store.SaveTrace(ctx, f.o.ID, domain.TaskID("a"), "tool", "ls"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if all, err := store.Traces(ctx, f.o.ID); err != nil || len(all) != maxTraces || time.Since(all[0].Time) > time.Minute {
+	if all, err := store.Traces(ctx, f.o.ID); err != nil || len(all) != maxTraces || all[maxTraces-1].Time.Before(before) {
 		t.Errorf("%d traces, %v", len(all), err)
 	}
 }
