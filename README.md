@@ -138,7 +138,7 @@ agent-orchestrator objective show OBJECTIVE_ID
 agent-orchestrator objective accept OBJECTIVE_ID
 ```
 
-`objective` has been tested only with fake agents. No real model has planned or completed one yet, and nothing here shows that several agents do better than one.
+Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`. See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
 
 For both:
 
@@ -378,7 +378,7 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 
 - Better context retrieval and context optimization
 - More robust memory and project-level knowledge
-- Real-agent evidence for objectives, and a comparison with a single agent
+- Objectives in larger projects, and a comparison with a single agent
 - Live codebase visualization
 - More tested provider integrations
 - Broader concurrency and failure testing, including crashes and cancellation with several real agents

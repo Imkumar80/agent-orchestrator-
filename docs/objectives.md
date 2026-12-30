@@ -1,8 +1,9 @@
 # Objectives: several agents on one goal
 
-**Experimental.** Tested with fake agents on real Git repositories and the real
-server. No real model has planned or completed an objective yet. Nothing here
-shows that several agents do better, faster or cheaper than one.
+**Experimental.** Real Codex and Claude have completed four objectives in two
+small projects, on Windows ([results](#results-with-real-agents)). Failures,
+crashes and recovery are tested with fake agents. Nothing here shows that several
+agents do better, faster or cheaper than one.
 
 ## Use it
 
@@ -61,6 +62,9 @@ Ctrl+C stops the agents and keeps the work; `objective resume` continues it.
   as such, until the final test.
 - `verify` replaces the test command for one task, as a list of arguments. Only
   your own plan file may use it.
+
+The planner may also answer that the objective cannot be done, for example because
+it is about code that does not exist. The objective then pauses with the reason.
 
 A plan is refused if it has a loop, an unknown dependency or agent, a path outside
 the repository, more than 12 tasks, or (from an agent) a command.
@@ -132,10 +136,36 @@ When something goes wrong:
 - Agents that report tokens only at the end of a turn can go over the budget. An
   agent that reports none pauses an objective that has a budget.
 - A changed test file is only reported by `show`, not refused.
-- There is no time limit for an agent that hangs. Use `cancel`.
+- Planning tends to give most tasks to the first agent. Use `--assign` to change
+  that.
 - Memories have no repository scope, so results are not saved as memories: they
   would be offered to tasks in unrelated projects.
 - Objectives are not visible in the dashboard or the HTTP API.
+
+## Results with real agents
+
+Measured on 2026-12-30 on Windows, in throwaway clones. Codex used `gpt-6-luna`
+with `workspace-write`; Claude used Haiku over ACP with `allow_edits`. "Hidden
+checks" are tests that the agents never saw.
+
+| Objective | Tasks | Agents | Result | Tokens (cached input) |
+| --- | --- | --- | --- | --- |
+| Stock reports in a small Go service | 3 | Codex, Claude | Verified after one retry; own check passed | 712,137 (600,072) |
+| Validate voice messages (Python) | 1 | Codex | Verified | 158,215 |
+| Safe invoices and an offline parser (own plan) | 2 at once | Codex, Claude | Verified; with the row above, 35 of 35 hidden checks | 1,331,397 |
+| Change a function that does not exist | 0 | Codex | Refused by the planner, as it should be | 110,071 |
+| Billing: carts, reports, voice tools, REST API, docs, CI | 4, then 2 | Codex, Claude | Verified, but 16 of 17 hidden checks; 17 of 17 after `replan` | 2,260,078 (1,929,793) |
+
+What this showed:
+
+- **Passing tests are not proof.** The billing work was verified, yet two
+  checkouts at the same moment could sell the same stock twice, and the new CI
+  command could not import the project. The agents' own tests covered neither.
+  Review the diff before `accept`.
+- **It uses many tokens,** mostly cached input, because every agent reads the
+  project again.
+- **These runs are few and small,** and each was done once. There was no
+  comparison with a single agent.
 
 ## What was there before, and what changed
 
