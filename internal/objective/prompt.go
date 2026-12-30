@@ -32,15 +32,22 @@ const (
 // report is what an agent says about its own work. Nothing depends on it being
 // true, except that "blocked" stops the task.
 type report struct {
-	Status  string `json:"status"`
-	Summary string `json:"summary"`
-	Reason  string `json:"reason"`
+	Status   string     `json:"status"`
+	Summary  string     `json:"summary"`
+	Reason   string     `json:"reason"`
+	Remember []proposal `json:"remember"`
 }
 
 // takeAnswer reads and removes a file the agent was asked to write. It returns
 // nil when there is none. A link could point outside the worktree, so only a
 // regular file is read.
 func takeAnswer(dir, name string) ([]byte, error) {
+	data, err := readAnswer(dir, name)
+	return data, errors.Join(err, os.RemoveAll(filepath.Join(dir, name)))
+}
+
+// readAnswer is takeAnswer for a file that the agent may still change.
+func readAnswer(dir, name string) ([]byte, error) {
 	file := filepath.Join(dir, name)
 	info, err := os.Lstat(file)
 	if errors.Is(err, os.ErrNotExist) {
@@ -50,7 +57,6 @@ func takeAnswer(dir, name string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		_ = os.RemoveAll(file)
 		return nil, fmt.Errorf("%s is not a regular file", name)
 	}
 	opened, err := os.Open(file)
@@ -62,7 +68,7 @@ func takeAnswer(dir, name string) ([]byte, error) {
 	if err == nil && len(data) > maxAnswerBytes {
 		err = fmt.Errorf("%s is larger than %d bytes", name, maxAnswerBytes)
 	}
-	return plainText(data), errors.Join(err, os.Remove(file))
+	return plainText(data), err
 }
 
 // plainText returns UTF-8 without a byte order mark. Windows PowerShell, which
@@ -104,6 +110,12 @@ func clip(text string, limit int) string {
 	return strings.ToValidUTF8(text[:head], "") + fmt.Sprintf("\n[... %d bytes left out ...]\n", len(text)-limit) + strings.ToValidUTF8(text[len(text)-(limit-head):], "")
 }
 
+// rememberRule lets an agent propose memories. They are checked, and a person
+// decides about each.
+const rememberRule = "- If you learned something that later work on this project needs and that is hard to see in the code, add at most two entries as " +
+	`"remember": [{"kind": "semantic for a fact, procedural for how work is done here, prospective for work that is left", "content": "one or two sentences", "file": "path/it/is/based/on", "quote": "a line copied exactly from that file", "reason": "why it will matter later"}]` +
+	" to the JSON. Usually there is nothing.\n"
+
 func quoted(command []string) string { return "`" + strings.Join(command, " ") + "`" }
 
 // prompt gives an agent its own task, its limits and the results it builds on,
@@ -143,7 +155,7 @@ func (o *Objective) prompt(t *Task) string {
 	fmt.Fprintf(&b, "\nWhen you finish, write the file %s in the current directory with this JSON:\n"+
 		`{"status": "done", "summary": "what you changed and what other tasks need to know, such as names and signatures"}`+
 		"\nIf the task cannot be done as described, for example because its assumptions are wrong, change nothing else and write:\n"+
-		`{"status": "blocked", "reason": "what is wrong and what the plan should do instead"}`+"\n", reportFile)
+		`{"status": "blocked", "reason": "what is wrong and what the plan should do instead"}`+"\n"+rememberRule, reportFile)
 	if t.Feedback != "" {
 		fmt.Fprintf(&b, "\nAn earlier attempt was not accepted. Its work may already be in the directory.\n%s\n", t.Feedback)
 	}

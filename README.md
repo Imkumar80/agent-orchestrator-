@@ -138,7 +138,7 @@ agent-orchestrator objective show OBJECTIVE_ID
 agent-orchestrator objective accept OBJECTIVE_ID
 ```
 
-Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`. See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
+Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`, or add `--reviews 1` to have another agent look for such bugs first (tested only with fake agents so far). Each repository also has its own [memory](docs/objectives.md#project-memory). See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
 
 For both:
 
@@ -366,7 +366,7 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 - **ACP agents differ** in modes, permission requests, cancellation and token reports. Each agent and version needs its own test.
 - **Events are live only.** They are not stored or replayed after a disconnect or restart.
 - **Recovery does not resume a session.** An interrupted agent must be started again. An objective keeps its finished tasks and asks you before it repeats one whose end is unknown.
-- **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report it at the end of a turn, so `--budget` is checked only between attempts, and a cancelled turn may report nothing.
+- **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report the total at the end of a turn. Until then it is estimated from the updates that Claude and Codex send over ACP, so `--budget` can stop both during a run. Estimates are marked, can be too high or too low, and are not a bill. For an agent without such updates, `--budget` is checked only between attempts. A cancelled turn may report no total.
 - **`/health`** shows only that the server is alive, not that a provider is ready.
 - **Experimental:** `objective`, Antigravity and `run --context`.
 

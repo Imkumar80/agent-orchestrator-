@@ -482,6 +482,11 @@ func (p *Provider) consume(r *execution) {
 				r.fail(failure("unexpected_native_session_update", protocol.ErrSessionUnknown))
 				continue
 			}
+			r.mu.Lock()
+			if r.pending { // Not the replay of a loaded conversation.
+				r.estimate.observe(update.Kind, update.Update)
+			}
+			r.mu.Unlock()
 			var value any
 			// Opaque extension numbers must retain their JSON lexemes while we
 			// recursively filter sensitive keys, without float64 conversion.

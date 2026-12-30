@@ -12,6 +12,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
 // Event kinds. KindHuman marks decisions made by a person.
@@ -31,7 +33,8 @@ type Event struct {
 // ErrNotFound means that no objective has the given ID.
 var ErrNotFound = errors.New("objective not found")
 
-const schemaVersion = 1
+// Version 2 added the project memories and the attempt events.
+const schemaVersion = 2
 
 const schema = `
 CREATE TABLE IF NOT EXISTS objectives (
@@ -49,7 +52,22 @@ CREATE TABLE IF NOT EXISTS objective_events (
     kind TEXT NOT NULL,
     message TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS objective_events_objective ON objective_events(objective_id);`
+CREATE INDEX IF NOT EXISTS objective_events_objective ON objective_events(objective_id);
+CREATE TABLE IF NOT EXISTS project_memories (
+    id TEXT PRIMARY KEY NOT NULL,
+    project TEXT NOT NULL,
+    memory_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_memories_project ON project_memories(project);
+CREATE TABLE IF NOT EXISTS attempt_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+    attempt TEXT NOT NULL,
+    time TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attempt_events_attempt ON attempt_events(objective_id, attempt);`
 
 // Store keeps objectives in their own SQLite file, apart from the server's
 // database. The process that holds an objective's lock is its only writer, so
@@ -185,6 +203,55 @@ func (s *Store) Events(ctx context.Context, id string) ([]Event, error) {
 func (s *Store) RequestCancel(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE objectives SET cancel_requested = 1 WHERE id = ?", id)
 	return err
+}
+
+// ClearCancel forgets a request that was answered.
+func (s *Store) ClearCancel(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(context.WithoutCancel(ctx), "UPDATE objectives SET cancel_requested = 0 WHERE id = ?", id)
+	return err
+}
+
+const (
+	maxTraceBytes = 500
+	maxTraces     = 1000 // For one attempt.
+)
+
+// Trace is one thing that an agent did, such as a command it ran.
+type Trace struct {
+	Attempt domain.TaskID `json:"attempt"`
+	Time    time.Time     `json:"time"`
+	Kind    string        `json:"kind"`
+	Text    string        `json:"text"`
+}
+
+// SaveTrace adds to an attempt's history, up to a limit.
+func (s *Store) SaveTrace(ctx context.Context, objective string, attempt domain.TaskID, kind, text string) error {
+	_, err := s.db.ExecContext(context.WithoutCancel(ctx), `INSERT INTO attempt_events (objective_id, attempt, time, kind, text)
+		SELECT ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM attempt_events WHERE objective_id = ? AND attempt = ?) < ?`,
+		objective, attempt, time.Now().UTC().Format(time.RFC3339Nano), kind, text, objective, attempt, maxTraces)
+	return err
+}
+
+// Traces returns what the agents of an objective did, oldest first.
+func (s *Store) Traces(ctx context.Context, objective string) ([]Trace, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT attempt, time, kind, text FROM attempt_events WHERE objective_id = ? ORDER BY seq", objective)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []Trace
+	for rows.Next() {
+		var t Trace
+		var at string
+		if err := rows.Scan(&t.Attempt, &at, &t.Kind, &t.Text); err != nil {
+			return nil, err
+		}
+		if t.Time, err = time.Parse(time.RFC3339Nano, at); err != nil {
+			return nil, err
+		}
+		all = append(all, t)
+	}
+	return all, rows.Err()
 }
 
 // cancelRequested ignores the end of ctx: a query that is cut off can keep its

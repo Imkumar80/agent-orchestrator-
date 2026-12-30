@@ -28,6 +28,7 @@ func TestObjectiveAgent(t *testing.T) {
 		return
 	}
 	in := bufio.NewReader(os.Stdin)
+	var hanging json.RawMessage
 	for {
 		line, err := in.ReadBytes('\n')
 		if err != nil {
@@ -52,7 +53,33 @@ func TestObjectiveAgent(t *testing.T) {
 					os.Exit(5)
 				}
 			}
-			if found := plannedTask.FindStringSubmatch(prompt); found == nil {
+			result["usage"] = map[string]any{"totalTokens": 1000, "outputTokens": 100}
+			if _, err := os.Stat(filepath.Join(dir, "hang-review")); err == nil && strings.Contains(prompt, "Independently inspect") {
+				say := func(update map[string]any) {
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": fmt.Sprintf("native-%d", os.Getpid()), "update": update}})
+				}
+				say(map[string]any{"sessionUpdate": "usage_update", "used": 4000, "size": 200000})
+				say(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "looking"}})
+				save(".agent-orchestrator-review.json", `{"complete":false,"reason":"not opened: right.txt","findings":[{"kind":"defect","severity":"high","file":"code.txt","quote":"fixed","description":"found before the stop","evidence":"e"}]}`)
+				say(map[string]any{"sessionUpdate": "usage_update", "used": 5000, "size": 200000})
+				hanging = request.ID
+				continue
+			}
+			if strings.Contains(prompt, "Independently inspect") {
+				for range 20 { // Events are live only, so repeat them until somebody listens.
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": fmt.Sprintf("native-%d", os.Getpid()), "update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "1", "title": "read left.txt", "kind": "read", "status": "completed"}}})
+					time.Sleep(25 * time.Millisecond)
+				}
+				answer := `{"complete":true}`
+				if _, err := os.Stat("fix-1.txt"); err != nil {
+					line, _ := os.ReadFile("left.txt")
+					answer = fmt.Sprintf(`{"complete":true,"findings":[{"kind":"defect","severity":"high","file":"left.txt","line":1,"quote":%q,"description":"left is \u001b[31mwrong","evidence":"see the line"}],
+						"remember":[{"kind":"procedural","content":"Keep left before right.","file":"left.txt","quote":%q,"reason":"order matters"}]}`, line, line)
+				}
+				save("code.txt", "changed by the reviewer")
+				save(".agent-orchestrator-review.json", answer)
+			} else if found := plannedTask.FindStringSubmatch(prompt); found == nil {
 				save(".agent-orchestrator-plan.json", `{"tasks":[
 					{"id":"left","objective":"write left","files":["left.txt"],"check":"final"},
 					{"id":"right","objective":"write right \u001b[31mred","files":["right.txt"],"check":"final"},
@@ -74,6 +101,12 @@ func TestObjectiveAgent(t *testing.T) {
 				save(".agent-orchestrator-report.json", `{"status":"done","summary":"wrote `+task+`"}`)
 			}
 			result["stopReason"] = "end_turn"
+		case "session/cancel":
+			if hanging == nil {
+				continue
+			}
+			request.ID, hanging = hanging, nil
+			result["stopReason"] = "cancelled"
 		default:
 			continue
 		}

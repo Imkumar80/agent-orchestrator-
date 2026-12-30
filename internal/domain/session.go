@@ -69,10 +69,32 @@ type TokenUsage struct {
 	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
 	OutputTokens          int64 `json:"output_tokens"`
 	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	// Estimated means that at least a part was not reported as a total by the
+	// provider but added up from what it said while working.
+	Estimated bool `json:"estimated,omitempty"`
+	// NextRequestTokens is the expected size of the next model request of a
+	// running session, or 0 while one is running or if it is not known.
+	NextRequestTokens int64 `json:"next_request_tokens,omitempty"`
 }
 
 // Total returns all tokens processed, counting cached input at full size.
 func (u TokenUsage) Total() int64 { return u.InputTokens + u.OutputTokens }
+
+// TotalText is the total for people, marked if it is an estimate.
+func (u TokenUsage) TotalText() string {
+	if u.Estimated {
+		return fmt.Sprintf("estimated %d", u.Total())
+	}
+	return fmt.Sprint(u.Total())
+}
+
+// Text also tells what the total consists of, if the provider reported it.
+func (u TokenUsage) Text() string {
+	if u.Estimated {
+		return u.TotalText() + " (not, or only partly, reported by the agent)"
+	}
+	return fmt.Sprintf("%d (new input %d, cached input %d, output %d)", u.Total(), u.InputTokens-u.CachedInputTokens, u.CachedInputTokens, u.OutputTokens)
+}
 
 func (u TokenUsage) Add(v TokenUsage) TokenUsage {
 	return TokenUsage{
@@ -81,6 +103,7 @@ func (u TokenUsage) Add(v TokenUsage) TokenUsage {
 		CacheWriteInputTokens: u.CacheWriteInputTokens + v.CacheWriteInputTokens,
 		OutputTokens:          u.OutputTokens + v.OutputTokens,
 		ReasoningOutputTokens: u.ReasoningOutputTokens + v.ReasoningOutputTokens,
+		Estimated:             u.Estimated || v.Estimated,
 	}
 }
 

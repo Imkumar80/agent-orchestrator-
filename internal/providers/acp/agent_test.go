@@ -193,6 +193,16 @@ func TestACPAgent(t *testing.T) {
 				pending = nil
 				continue
 			}
+			if mode == "usage-updates" { // Two requests of 300 and 400 tokens, then it waits.
+				text := map[string]any{"content": map[string]any{"type": "text", "text": "x"}}
+				for _, used := range []int{250, 300, 350, 400} {
+					update("usage_update", map[string]any{"used": used, "size": 1000})
+					if used%100 == 50 {
+						update("agent_message_chunk", text)
+					}
+				}
+				continue
+			}
 			if mode == "process-exit" {
 				os.Exit(9)
 			}

@@ -36,6 +36,8 @@ type Request struct {
 	Started func(domain.SessionID)
 	// Used is called with the usage so far; true means the agent must be stopped.
 	Used func(domain.TokenUsage) bool
+	// Seen is called with what the agent did, such as commands it ran.
+	Seen func(kind, text string)
 }
 
 // Result is how an execution ended.
@@ -72,7 +74,7 @@ type Engine struct {
 	o  *Objective
 	mu sync.Mutex // Guards o and the fields below.
 	// live is the usage of running sessions, which is not in o yet.
-	live    map[domain.TaskID]int64
+	live    map[domain.TaskID]domain.TokenUsage
 	hold    string // Why no more work may start.
 	budget  bool   // hold is about the budget, so running agents stop too.
 	fatal   error
@@ -175,8 +177,11 @@ func (e *Engine) Run(ctx context.Context, o *Objective) error {
 }
 
 func (e *Engine) begin(ctx context.Context, o *Objective) (context.Context, func()) {
-	e.o, e.live, e.gate = o, map[domain.TaskID]int64{}, make(chan struct{}, 1)
+	e.o, e.live, e.gate = o, map[domain.TaskID]domain.TokenUsage{}, make(chan struct{}, 1)
 	e.hold, e.budget, e.fatal = "", false, nil
+	if o.Project == "" {
+		o.Project = Project(ctx, o.Repository)
+	}
 	if e.Poll == 0 {
 		e.Poll = time.Second
 	}
@@ -290,20 +295,35 @@ func (e *Engine) startable(ctx context.Context) []*Task {
 	return start
 }
 
+// spent is the usage of all attempts, including those that are running.
+func (e *Engine) spent() (domain.TokenUsage, bool) {
+	total, known := e.o.Usage()
+	for _, usage := range e.live {
+		total = total.Add(usage)
+	}
+	return total, known
+}
+
+// reserve ends the budget early if a request of the expected size does not fit.
+// Reviews use it, because what they found is saved as they work. It must be
+// called with e.mu held.
+func (e *Engine) reserve(next int64) {
+	total, _ := e.spent()
+	if limit := e.o.Options.Budget; limit > 0 && next > 0 && total.Total()+next > limit {
+		e.budget, e.hold = true, fmt.Sprintf("its next request of about %d tokens would pass the token budget (%s of %d used)", next, total.TotalText(), limit)
+	}
+}
+
 // overBudget must be called with e.mu held.
 func (e *Engine) overBudget() bool {
 	if e.budget || e.o.Options.Budget == 0 {
 		return e.budget
 	}
-	used, known := e.o.Usage()
-	total := used.Total()
-	for _, tokens := range e.live {
-		total += tokens
-	}
-	if total >= e.o.Options.Budget {
-		e.budget, e.hold = true, fmt.Sprintf("the token budget is used up (%d of %d); resume with a higher --budget", total, e.o.Options.Budget)
+	total, known := e.spent()
+	if total.Total() >= e.o.Options.Budget {
+		e.budget, e.hold = true, fmt.Sprintf("the token budget is used up (%s of %d); resume with a higher --budget", total.TotalText(), e.o.Options.Budget)
 	} else if !known {
-		e.budget, e.hold = true, "an agent did not report its tokens, so the budget cannot be enforced; resume with --budget 0 to go on without one"
+		e.budget, e.hold = true, "an agent did not report its total tokens, so the budget cannot be enforced; resume with --budget 0 to go on without one"
 	}
 	return e.budget
 }
@@ -346,6 +366,7 @@ func (e *Engine) fail(t *Task, reason string) {
 				other.Status, other.Error = TaskBlocked, "it needs "+t.ID+", which failed"
 			}
 		}
+		e.o.settle(t, FindingOpen, t.ID+" did not fix it: "+t.Error)
 	})
 }
 
@@ -370,7 +391,15 @@ func (e *Engine) attempt(ctx context.Context, t *Task, dir string) (bool, error)
 		} else {
 			next.Prompt = e.o.prompt(t)
 		}
+		about, files := t.Objective+"\n"+t.Description, slices.Clone(t.Files)
 		e.mu.Unlock()
+		if next.Continues == "" {
+			if next.Prompt, next.Context, err = e.assemble(ctx, next.Prompt, about, files); err != nil {
+				return false, err
+			}
+		} else {
+			next.Context = []Part{{Name: "feedback; the conversation has the rest", Level: LevelRecent, Bytes: len(next.Prompt)}}
+		}
 		if stop {
 			e.change(say(t.ID, "stopped before another attempt"), func() { t.Status = TaskStopped })
 			return false, nil
@@ -403,14 +432,21 @@ func (e *Engine) run(ctx context.Context, name string, a *Attempt, dir string) R
 		Used: func(usage domain.TokenUsage) bool {
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			e.live[a.TaskID] = usage.Total()
+			e.live[a.TaskID] = usage
+			if r := e.o.openReview(); r != nil && a == &r.Attempt && !e.overBudget() {
+				e.reserve(usage.NextRequestTokens)
+			}
 			return e.overBudget()
+		},
+		Seen: func(kind, text string) {
+			// The history is useful but not needed to go on.
+			_ = e.Store.SaveTrace(ctx, e.o.ID, a.TaskID, kind, clip(redact.Event(text), maxTraceBytes))
 		},
 	})
 	result.TimedOut = result.Stopped && outside.Err() == nil && ctx.Err() != nil
 	tokens := "tokens not reported"
 	if result.Usage != nil {
-		tokens = fmt.Sprintf("%d tokens", result.Usage.Total())
+		tokens = result.Usage.TotalText() + " tokens"
 	}
 	events := say(name, "the agent ended: %s (%s)", result.Outcome, tokens)
 	if result.Refusals > 0 {
@@ -515,7 +551,7 @@ func (e *Engine) collect(ctx context.Context, t *Task, a *Attempt, dir string) (
 		if _, err := git(ctx, dir, "add", "-A"); err != nil {
 			return false, err
 		}
-		e.change(nil, func() { a.Staged, t.Summary = true, said.Summary })
+		e.change(nil, func() { a.Staged, t.Summary, t.Remember = true, said.Summary, said.Remember })
 	} else {
 		if merging(ctx, dir) {
 			if _, err := git(ctx, dir, "merge", "--abort"); err != nil {
@@ -574,7 +610,7 @@ func (e *Engine) collect(ctx context.Context, t *Task, a *Attempt, dir string) (
 			e.change(nil, func() { a.Verification = "failed" })
 			return e.reject(t, a, "the tests failed", "The tests failed. Fix the code so they pass; do not weaken the tests.\n\nOutput of "+quoted(command)+":\n"+clip(result.Output, maxFailureBytes)), nil
 		}
-		e.change(say(t.ID, "its tests passed"), func() { a.Verification = "passed" })
+		e.change(say(t.ID, "its tests passed"), func() { a.Verification, t.TestOutput = "passed", clip(redact.Event(result.Output), maxSummary) })
 	} else {
 		e.change(say(t.ID, "NOT TESTED yet: the plan leaves this to the final test"), func() { a.Verification = "deferred" })
 	}
@@ -688,12 +724,16 @@ func (e *Engine) integrated(ctx context.Context, t *Task) {
 		o.Head, t.Status, t.Error, t.Feedback = t.Commit, TaskIntegrated, "", ""
 		if t.Tested && len(t.Verify) == 0 {
 			o.VerifiedCommit = t.Commit
+			o.LastTest = &TestRecord{Commit: t.Commit, Command: strings.Join(o.Test, " "), Output: t.TestOutput}
 		}
+		o.settle(t, FindingAddressed, "")
 		if a := &t.Attempts[len(t.Attempts)-1]; a.EndedAt == nil {
 			a.Integration = "integrated"
 			a.close("")
 		}
 	})
+	e.propose(ctx, t.ID, t.Attempts[len(t.Attempts)-1].TaskID, t.Commit, t.Remember)
+	e.change(nil, func() { t.Remember = nil })
 	e.trees.Lock()
 	defer e.trees.Unlock()
 	dir := e.o.dir(t.worktree())
@@ -712,7 +752,7 @@ func (e *Engine) blocked(t *Task, a *Attempt, reason string) error {
 		reason = "no reason given"
 	}
 	reason = fmt.Sprintf("task %s is not possible as planned: %s", t.ID, reason)
-	if e.o.Replans >= e.o.Options.Replans {
+	if e.o.Replans >= e.o.Options.Replans || len(t.Fixes) > 0 {
 		return errors.New(reason)
 	}
 	e.change(say(t.ID, "BLOCKED: %s", reason), func() {
@@ -747,6 +787,9 @@ func (e *Engine) conclude(ctx context.Context) (bool, error) {
 	}
 	uncertain := names(TaskUncertain)
 	switch {
+	case context.Cause(ctx) == errCancelled && o.OnlyReviewLeft():
+		e.change(say("", "VERIFIED as before; the fix was cancelled"), func() { o.SkipReview("you cancelled it") })
+		return false, e.Store.ClearCancel(ctx, o.ID)
 	case context.Cause(ctx) == errCancelled:
 		pause(Cancelled, "you cancelled it; its work is kept until you reject it")
 	case ctx.Err() != nil:
@@ -755,9 +798,9 @@ func (e *Engine) conclude(ctx context.Context) (bool, error) {
 		pause(Paused, "it is not known what happened to "+uncertain+"; check its session, then resume with --retry to start it again")
 	case o.Revise != "":
 		return false, e.plan(ctx)
-	case e.hold != "":
+	case e.hold != "" && (names(TaskPending, TaskStopped) != "" || names(TaskFailed) != "" && !o.onlyFixesFailed()):
 		pause(Paused, e.hold)
-	case names(TaskFailed) != "":
+	case names(TaskFailed) != "" && !o.onlyFixesFailed():
 		reason := "failed: " + names(TaskFailed)
 		if blocked := names(TaskBlocked); blocked != "" {
 			reason += "; not started because of that: " + blocked
@@ -830,9 +873,28 @@ func (e *Engine) final(ctx context.Context) (bool, error) {
 			})
 			return true, nil
 		}
-		e.change(nil, func() { o.VerifiedCommit = o.Head })
+		e.change(nil, func() {
+			o.VerifiedCommit = o.Head
+			o.LastTest = &TestRecord{Commit: o.Head, Command: strings.Join(o.Test, " "), Output: clip(redact.Event(result.Output), maxSummary)}
+		})
 	}
-	set(Verified, "all tasks are integrated and the tests passed on %.12s; it waits for your decision", o.Head)
+	if o.reviewDue() {
+		e.review(ctx)
+		if e.fatal != nil {
+			return false, e.fatal
+		}
+		if ctx.Err() != nil {
+			if context.Cause(ctx) != errCancelled {
+				return true, nil // conclude says why it stopped.
+			}
+			// Cancelling a review does not throw away verified work.
+			if err := e.Store.ClearCancel(ctx, o.ID); err != nil {
+				return false, err
+			}
+			e.change(nil, func() { o.ReviewAsked = false })
+		}
+	}
+	set(Verified, "all tasks are integrated and the tests passed on %.12s; %s; it waits for your decision", o.Head, o.ReviewState())
 	return false, nil
 }
 
@@ -874,7 +936,10 @@ func (e *Engine) plan(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		next := Attempt{TaskID: id, Agent: o.Agents[0], StartedAt: time.Now().UTC(), Verification: "not_run", Integration: "not_run", Prompt: o.planPrompt(ctx, dir, o.Revise, problem, rejected)}
+		next := Attempt{TaskID: id, Agent: o.Agents[0], StartedAt: time.Now().UTC(), Verification: "not_run", Integration: "not_run"}
+		if next.Prompt, next.Context, err = e.assemble(ctx, o.planPrompt(ctx, dir, o.Revise, problem, rejected), o.Description, nil); err != nil {
+			return stop(Paused, err.Error())
+		}
 		e.change(say("", "asking %s for a plan", next.Agent), func() { o.Planning = append(o.Planning, next) })
 		a := &o.Planning[n]
 		result := e.run(ctx, "", a, dir)

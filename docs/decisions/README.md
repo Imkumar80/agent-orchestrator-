@@ -27,6 +27,7 @@ or `SKILL.md`, which remains the primary architectural specification.
 | [0015](0015-answer-acp-permissions-by-policy.md) | Answer ACP permission requests by policy | Accepted |
 | [0016](0016-identify-agents-by-validated-names.md) | Identify agents by validated names | Accepted |
 | [0017](0017-coordinate-objectives-from-the-cli.md) | Coordinate objectives from the CLI with their own store | Accepted |
+| [0018](0018-review-and-project-memory-in-objectives.md) | Review and project memory belong to objectives | Accepted |
 
 ## When to write an ADR
 

@@ -203,7 +203,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if *budget > 0 {
 			limit = *budget - used.Total()
 		}
-		refusals := countRefusals(ctx, c, response.Session.ID)
+		refusals := countRefusals(ctx, c, response.Session.ID, func(json.RawMessage) {})
 		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, func(usage domain.TokenUsage) bool { return limit > 0 && usage.Total() >= limit })
 		if err != nil {
 			failure = fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
@@ -214,8 +214,9 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		current.AgentOutcome, current.Usage = string(session.Status), session.Usage
 		if session.Usage != nil {
 			used = used.Add(*session.Usage)
-			fmt.Fprintf(r.Out, "Tokens: %s\n", usageText(*session.Usage))
-		} else {
+			fmt.Fprintf(r.Out, "Tokens: %s\n", session.Usage.Text())
+		}
+		if session.Usage == nil || session.Usage.Estimated {
 			usageKnown = false
 		}
 		if count := refusals(); count > 0 {
@@ -234,7 +235,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			return err
 		}
 		if stopped && session.Status == domain.SessionInterrupted {
-			failure = fmt.Errorf("stopped at the token budget (%d of %d used); the work may be unfinished and was not tested", used.Total(), *budget)
+			failure = fmt.Errorf("stopped at the token budget (%s of %d used); the work may be unfinished and was not tested", used.TotalText(), *budget)
 			break
 		}
 		if session.Status != domain.SessionCompleted {
@@ -277,11 +278,11 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			break
 		}
 		if *budget > 0 && !usageKnown {
-			failure = fmt.Errorf("%w; stopped because %s did not report tokens for the budget", failure, name)
+			failure = fmt.Errorf("%w; stopped because %s did not report its total tokens, so the budget cannot be enforced", failure, name)
 			break
 		}
 		if *budget > 0 && used.Total() >= *budget {
-			failure = fmt.Errorf("%w; stopped at the token budget (%d of %d used)", failure, used.Total(), *budget)
+			failure = fmt.Errorf("%w; stopped at the token budget (%s of %d used)", failure, used.TotalText(), *budget)
 			break
 		}
 		// Drop what the tests changed, returning to the staged agent work.
@@ -320,7 +321,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	if failure != nil {
 		result, keep = "NOT PASSED", ""
 	}
-	tokens := usageText(used)
+	tokens := used.Text()
 	if used.Total() == 0 && !usageKnown {
 		tokens = "not reported"
 	} else if !usageKnown {
@@ -399,10 +400,6 @@ func clip(text string, limit int) string {
 	return strings.ToValidUTF8(text[:head], "") + fmt.Sprintf("\n[... %d bytes left out ...]\n", len(text)-limit) + strings.ToValidUTF8(text[len(text)-tail:], "")
 }
 
-func usageText(u domain.TokenUsage) string {
-	return fmt.Sprintf("%d (new input %d, cached input %d, output %d)", u.Total(), u.InputTokens-u.CachedInputTokens, u.CachedInputTokens, u.OutputTokens)
-}
-
 // startFailure explains a task that could not be started. If the server did not
 // answer, an agent may be running for it, so that is stopped first.
 func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err error) error {
@@ -428,12 +425,13 @@ func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err e
 
 // countRefusals follows a session's events until the returned function is called.
 // The count only helps to explain a result, so a stream that fails is ignored.
-func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID) func() int {
+func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID, seen func(json.RawMessage)) func() int {
 	ctx, cancel := context.WithCancel(ctx)
 	count, done := 0, make(chan struct{})
 	go func() {
 		defer close(done)
 		_ = c.StreamEvents(ctx, id, func(event client.Event) error {
+			seen(event.Payload)
 			var request struct{ Kind, Decision string }
 			if json.Unmarshal(event.Payload, &request) == nil && request.Kind == "permission_request" && !strings.HasPrefix(request.Decision, "allow_") {
 				count++

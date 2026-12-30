@@ -88,6 +88,11 @@ func (o *Objective) Clean(ctx context.Context, keepIntegration bool) error {
 			failed = errors.Join(failed, err)
 		}
 	}
+	copies, err := filepath.Glob(filepath.Join(o.Worktrees, o.ID+"-review.*"))
+	failed = errors.Join(failed, err)
+	for _, dir := range copies {
+		failed = errors.Join(failed, os.RemoveAll(dir))
+	}
 	branches, err := git(ctx, o.Repository, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/")
 	if err != nil {
 		return errors.Join(failed, err)

@@ -511,7 +511,7 @@ func TestBudgetPausesWithoutLosingWork(t *testing.T) {
 	})
 	f.o.Options.Budget = 100
 	f.run(Paused)
-	if !strings.Contains(f.o.Reason, "budget") || statuses(f.o) != "a=integrated b=stopped" {
+	if !strings.Contains(f.o.Reason, "the token budget is used up (120 of 100)") || statuses(f.o) != "a=integrated b=stopped" {
 		t.Fatalf("%s: %s", f.o.Reason, statuses(f.o))
 	}
 	f.run(Paused) // Resuming alone must not spend more.
@@ -792,7 +792,7 @@ func TestLinkedAnswerIsNotFollowed(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(dir, reportFile)); err != nil {
 		t.Skip("links are not available:", err)
 	}
-	if got, _ := readReport(dir); got != (report{}) {
+	if got, _ := readReport(dir); got.Status != "" || got.Summary != "" {
 		t.Errorf("a link was followed: %+v", got)
 	}
 	if _, err := os.Stat(secret); err != nil {

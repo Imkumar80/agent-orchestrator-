@@ -91,6 +91,11 @@ func TestParallelRunGate(t *testing.T) {
 // given test in this binary. stop ends the server early.
 func startFakeAgentServer(t *testing.T, repo, agent string, environment map[string]string) (address string, api *client.Client, stop func()) {
 	t.Helper()
+	return startFakeAgentServerAs(t, domain.ProviderOpenCode, repo, agent, environment)
+}
+
+func startFakeAgentServerAs(t *testing.T, name domain.AgentProvider, repo, agent string, environment map[string]string) (address string, api *client.Client, stop func()) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -99,12 +104,12 @@ func startFakeAgentServer(t *testing.T, repo, agent string, environment map[stri
 	_ = listener.Close()
 	environment["GORACE"] = "atexit_sleep_ms=0"
 	definition, _ := json.Marshal(config.ACPProcess{
-		Name: domain.ProviderOpenCode, Executable: os.Args[0], Args: []string{"-test.run=^" + agent + "$"},
+		Name: name, Executable: os.Args[0], Args: []string{"-test.run=^" + agent + "$"},
 		Environment: environment, StartupTimeout: "1m",
 	})
 	values := map[string]string{
 		config.EnvHTTPAddress: address, config.EnvDatabasePath: filepath.Join(t.TempDir(), "app.db"), config.EnvWorkspace: repo,
-		config.EnvEnabledProviders: "opencode", config.EnvMemoryEnabled: "false", config.EnvACPConfig: string(definition),
+		config.EnvEnabledProviders: string(name), config.EnvMemoryEnabled: "false", config.EnvACPConfig: string(definition),
 	}
 	cfg, err := config.LoadFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok })
 	if err != nil {
