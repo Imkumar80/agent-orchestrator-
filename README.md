@@ -126,7 +126,21 @@ flowchart TD
 
 ## Multi-agent execution
 
-One server can run many tasks at once, with the same or different agents. Start each `run` in its own terminal. There is no scheduler that divides one goal between agents: every task is independent, and you choose its agent.
+One server can run many tasks at once, with the same or different agents. There are two ways to use that:
+
+- **`run`**: independent tasks. Start each in its own terminal and choose its agent.
+- **`objective`** (experimental): one larger goal. An agent proposes a graph of tasks, you approve it, and the coordinator runs the tasks in dependency order, tests and integrates each one, and asks you before anything is merged. See [Objectives](docs/objectives.md).
+
+```powershell
+agent-orchestrator objective start --description "Add rate limiting to the API and document it" --agents codex,claude --budget 2000000 -- go test ./...
+agent-orchestrator objective approve OBJECTIVE_ID
+agent-orchestrator objective show OBJECTIVE_ID
+agent-orchestrator objective accept OBJECTIVE_ID
+```
+
+`objective` has been tested only with fake agents. No real model has planned or completed one yet, and nothing here shows that several agents do better than one.
+
+For both:
 
 - **Isolation.** `run` creates a worktree from your last commit, in your user cache directory. Agents share the repository's Git history but not their working files. `task create` and the dashboard's New Task screen do **not** create a worktree; the agent works in the directory you name.
 - **Tracking.** Each attempt is one session with its own ID, status, token usage and process tree. Operations on one session are serialized without blocking the others.
@@ -294,6 +308,7 @@ internal/
   domain/             Task, session, event and memory types
   events/             In-memory event broker
   memory/             Memory validation, ranking and formatting
+  objective/          Task graph, scheduling, integration and recovery for objectives
   orchestrator/       Coordinator and single-step planner
   ports/              Interfaces between the core and its adapters
   process/            Process supervision for Windows and Unix
@@ -350,10 +365,10 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 - **Real-agent evidence is small.** All ACP tests with real models were small tasks on Windows. Linux is covered by automated tests with fake agents.
 - **ACP agents differ** in modes, permission requests, cancellation and token reports. Each agent and version needs its own test.
 - **Events are live only.** They are not stored or replayed after a disconnect or restart.
-- **Recovery does not resume work.** Interrupted tasks must be started again.
+- **Recovery does not resume a session.** An interrupted agent must be started again. An objective keeps its finished tasks and asks you before it repeats one whose end is unknown.
 - **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report it at the end of a turn, so `--budget` is checked only between attempts, and a cancelled turn may report nothing.
 - **`/health`** shows only that the server is alive, not that a provider is ready.
-- **Experimental:** Antigravity and `run --context`.
+- **Experimental:** `objective`, Antigravity and `run --context`.
 
 ## Roadmap
 
@@ -363,7 +378,7 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 
 - Better context retrieval and context optimization
 - More robust memory and project-level knowledge
-- Multi-agent planning and scheduling
+- Real-agent evidence for objectives, and a comparison with a single agent
 - Live codebase visualization
 - More tested provider integrations
 - Broader concurrency and failure testing, including crashes and cancellation with several real agents
@@ -491,6 +506,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
 
 ### More documentation
 
+- [Objectives: several agents on one goal](docs/objectives.md)
 - [Setup, readiness and dashboard behaviour](docs/productization.md)
 - [Codex process audit](docs/codex-runtime-audit.md)
 - [ACP protocol client](docs/provider-expansion/acp-v1-foundation.md), [ACP adapter](docs/provider-expansion/acp-provider-adapter.md) and [process supervisor](docs/provider-expansion/process-supervisor.md)

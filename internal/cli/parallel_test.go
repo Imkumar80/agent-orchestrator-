@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,19 +87,20 @@ func TestParallelRunGate(t *testing.T) {
 	os.Exit(0)
 }
 
-// Only the agent is fake here: the server, Git, the worktrees, the test command
-// and the run log are real.
-func TestParallelRunsRetryIndependently(t *testing.T) {
-	repo, prompts := runTestRepository(t), t.TempDir()
+// startFakeAgentServer runs the real server with one agent, opencode, which is the
+// given test in this binary. stop ends the server early.
+func startFakeAgentServer(t *testing.T, repo, agent string, environment map[string]string) (address string, api *client.Client, stop func()) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	address := listener.Addr().String()
+	address = listener.Addr().String()
 	_ = listener.Close()
+	environment["GORACE"] = "atexit_sleep_ms=0"
 	definition, _ := json.Marshal(config.ACPProcess{
-		Name: domain.ProviderOpenCode, Executable: os.Args[0], Args: []string{"-test.run=^TestParallelRunAgent$"},
-		Environment: map[string]string{"ORCH_PARALLEL_AGENT": prompts, "GORACE": "atexit_sleep_ms=0"}, StartupTimeout: "1m",
+		Name: domain.ProviderOpenCode, Executable: os.Args[0], Args: []string{"-test.run=^" + agent + "$"},
+		Environment: environment, StartupTimeout: "1m",
 	})
 	values := map[string]string{
 		config.EnvHTTPAddress: address, config.EnvDatabasePath: filepath.Join(t.TempDir(), "app.db"), config.EnvWorkspace: repo,
@@ -108,23 +110,32 @@ func TestParallelRunsRetryIndependently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
 	go func() { stopped <- app.RunWithConfig(ctx, cfg) }()
-	t.Cleanup(func() {
-		stop()
+	stop = sync.OnceFunc(func() {
+		cancel()
 		if err := <-stopped; err != nil {
 			t.Error(err)
 		}
 	})
-	api, _ := client.New("http://" + address)
+	t.Cleanup(stop)
+	api, _ = client.New("http://" + address)
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := api.Health(ctx); err == nil {
-			break
+			return address, api, stop
 		} else if time.Now().After(deadline) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// Only the agent is fake here: the server, Git, the worktrees, the test command
+// and the run log are real.
+func TestParallelRunsRetryIndependently(t *testing.T) {
+	repo, prompts := runTestRepository(t), t.TempDir()
+	ctx := context.Background()
+	address, api, _ := startFakeAgentServer(t, repo, "TestParallelRunAgent", map[string]string{"ORCH_PARALLEL_AGENT": prompts})
 
 	limit, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()

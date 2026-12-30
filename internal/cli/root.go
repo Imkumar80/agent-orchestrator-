@@ -122,6 +122,8 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 		return r.start(ctx, apiClient, server, args[1:])
 	case "run":
 		return r.run(ctx, apiClient, args[1:])
+	case "objective":
+		return r.objective(ctx, apiClient, args[1:])
 	case "task":
 		return r.task(ctx, apiClient, args[1:])
 	case "session":
@@ -179,6 +181,7 @@ Commands:
   serve                         Start the orchestration HTTP server
   run                           Run a task in a git worktree, then test the result
   accept TASK_ID                Merge the result of a run and remove its worktree
+  objective start               Divide a larger goal between agents (see objective --help)
   task create                   Create and start a task
   session get <session_id>      Show a session
   session cancel <session_id>  Interrupt a session
