@@ -17,6 +17,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 type Handler struct {
@@ -137,6 +138,9 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 				Code: "provider_start_failed", Message: "The provider failed to start the task.", SessionID: string(session.ID),
 			}})
 			return
+		}
+		if status, _, _ := mapError(err); status == http.StatusInternalServerError && h.logger != nil {
+			h.logger.Error("task could not be started", "task_id", task.ID, "provider", task.Provider, "error", redact.Error(err.Error()))
 		}
 		writeMappedError(w, err)
 		return

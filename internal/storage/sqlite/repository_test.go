@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -352,6 +353,19 @@ func TestCloseAndInvalidConfiguration(t *testing.T) {
 	}
 	if _, err := repo.Get(context.Background(), "any"); err == nil {
 		t.Fatal("Get() succeeded after Close()")
+	}
+}
+
+// Task descriptions are used as search text, and SQLite limits how deep one
+// expression may be, so the number of words must not matter.
+func TestSearchMemoriesAcceptsLongText(t *testing.T) {
+	repository := openTestRepository(t, filepath.Join(t.TempDir(), "memory.db"))
+	var words []string
+	for i := range 3000 {
+		words = append(words, fmt.Sprintf("word%d", i))
+	}
+	if _, err := repository.SearchMemories(context.Background(), domain.MemorySearchQuery{Query: strings.Join(words, " ")}); err != nil {
+		t.Fatal(err)
 	}
 }
 
