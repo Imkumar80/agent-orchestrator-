@@ -32,9 +32,10 @@ const (
 // report is what an agent says about its own work. Nothing depends on it being
 // true, except that "blocked" stops the task.
 type report struct {
-	Status  string `json:"status"`
-	Summary string `json:"summary"`
-	Reason  string `json:"reason"`
+	Status   string     `json:"status"`
+	Summary  string     `json:"summary"`
+	Reason   string     `json:"reason"`
+	Remember []proposal `json:"remember"`
 }
 
 // takeAnswer reads and removes a file the agent was asked to write. It returns
@@ -104,6 +105,12 @@ func clip(text string, limit int) string {
 	return strings.ToValidUTF8(text[:head], "") + fmt.Sprintf("\n[... %d bytes left out ...]\n", len(text)-limit) + strings.ToValidUTF8(text[len(text)-(limit-head):], "")
 }
 
+// rememberRule lets an agent propose memories. They are checked, and a person
+// decides about each.
+const rememberRule = "- If you learned something that later work on this project needs and that is hard to see in the code, add at most two entries as " +
+	`"remember": [{"kind": "semantic for a fact, procedural for how work is done here, prospective for work that is left", "content": "one or two sentences", "file": "path/it/is/based/on", "quote": "a line copied exactly from that file", "reason": "why it will matter later"}]` +
+	" to the JSON. Usually there is nothing.\n"
+
 func quoted(command []string) string { return "`" + strings.Join(command, " ") + "`" }
 
 // prompt gives an agent its own task, its limits and the results it builds on,
@@ -143,7 +150,7 @@ func (o *Objective) prompt(t *Task) string {
 	fmt.Fprintf(&b, "\nWhen you finish, write the file %s in the current directory with this JSON:\n"+
 		`{"status": "done", "summary": "what you changed and what other tasks need to know, such as names and signatures"}`+
 		"\nIf the task cannot be done as described, for example because its assumptions are wrong, change nothing else and write:\n"+
-		`{"status": "blocked", "reason": "what is wrong and what the plan should do instead"}`+"\n", reportFile)
+		`{"status": "blocked", "reason": "what is wrong and what the plan should do instead"}`+"\n"+rememberRule, reportFile)
 	if t.Feedback != "" {
 		fmt.Fprintf(&b, "\nAn earlier attempt was not accepted. Its work may already be in the directory.\n%s\n", t.Feedback)
 	}

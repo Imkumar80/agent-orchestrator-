@@ -17,9 +17,10 @@ const (
 	Planning         Status = "planning"
 	AwaitingApproval Status = "awaiting_approval" // The plan needs a person's approval.
 	Running          Status = "running"
-	Paused           Status = "paused"   // Stopped with work left; Reason says why.
-	Failed           Status = "failed"   // Some task or the final test failed.
-	Verified         Status = "verified" // Everything is integrated and the tests passed.
+	Reviewing        Status = "reviewing" // Verified; an independent review is under way.
+	Paused           Status = "paused"    // Stopped with work left; Reason says why.
+	Failed           Status = "failed"    // Some task or the final test failed.
+	Verified         Status = "verified"  // Everything is integrated and the tests passed.
 	Accepted         Status = "accepted"
 	Rejected         Status = "rejected"
 	Cancelled        Status = "cancelled"
@@ -93,6 +94,12 @@ type Task struct {
 	// Generation numbers the worktree. A retry after an uncertain attempt gets a
 	// new one, because the earlier agent may still be writing to the old one.
 	Generation int `json:"generation,omitempty"`
+	// Fixes are the review findings that this task has to resolve.
+	Fixes []string `json:"fixes,omitempty"`
+	// Remember are memories that its agent proposed, until they are checked.
+	Remember []proposal `json:"remember,omitempty"`
+	// TestOutput is the end of the output of its last passing test.
+	TestOutput string `json:"test_output,omitempty"`
 }
 
 // Attempt keeps the separate results of one agent execution.
@@ -102,8 +109,10 @@ type Attempt struct {
 	SessionID domain.SessionID     `json:"session_id,omitempty"`
 	Continues domain.SessionID     `json:"continues,omitempty"`
 	Prompt    string               `json:"prompt"`
-	StartedAt time.Time            `json:"started_at"`
-	EndedAt   *time.Time           `json:"ended_at,omitempty"`
+	// Context lists what Prompt was assembled from.
+	Context   []Part     `json:"context,omitempty"`
+	StartedAt time.Time  `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
 	// Outcome is the final session status, "not_started" or "unknown".
 	Outcome      string             `json:"agent_outcome,omitempty"`
 	Usage        *domain.TokenUsage `json:"usage"` // null when not reported.
@@ -137,10 +146,18 @@ type Objective struct {
 	Revise  string `json:"revise,omitempty"`
 	Repairs int    `json:"repairs"`
 	// VerifiedCommit is the last commit on which the full tests passed.
-	VerifiedCommit string        `json:"verified_commit,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
-	Worked         time.Duration `json:"worked_ns"`
+	VerifiedCommit string      `json:"verified_commit,omitempty"`
+	LastTest       *TestRecord `json:"last_test,omitempty"`
+	// Reviewer looks at the verified work; empty means the last of Agents.
+	Reviewer domain.AgentProvider `json:"reviewer,omitempty"`
+	Reviews  []*Review            `json:"reviews,omitempty"`
+	// ReviewAsked means that a person wants a review beyond the automatic ones.
+	ReviewAsked bool `json:"review_asked,omitempty"`
+	// Project separates the memories of different repositories.
+	Project   string        `json:"project,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
+	UpdatedAt time.Time     `json:"updated_at"`
+	Worked    time.Duration `json:"worked_ns"`
 }
 
 // Options are the limits a person sets for an objective.
@@ -149,7 +166,8 @@ type Options struct {
 	Attempts int   `json:"attempts"` // For each task.
 	Replans  int   `json:"replans"`
 	Repairs  int   `json:"repairs"`
-	Budget   int64 `json:"budget"` // Total tokens; 0 means no limit.
+	Budget   int64 `json:"budget"`            // Total tokens; 0 means no limit.
+	Reviews  int   `json:"reviews,omitempty"` // Automatic reviews; 0 means none.
 }
 
 // Branch is the integration branch. "agent-orchestrator accept" merges it.
@@ -181,6 +199,9 @@ func (o *Objective) Usage() (total domain.TokenUsage, known bool) {
 	for _, t := range o.Tasks {
 		add(t.Attempts)
 	}
+	for _, r := range o.Reviews {
+		add([]Attempt{r.Attempt})
+	}
 	return total, known
 }
 
@@ -199,6 +220,8 @@ type Metrics struct {
 	Usage             domain.TokenUsage `json:"usage"`
 	UsageKnown        bool              `json:"usage_complete"`
 	RetryTokens       int64             `json:"retry_tokens"`
+	Reviews           int               `json:"reviews"`
+	ReviewTokens      int64             `json:"review_tokens"`
 	AgentTokens       map[string]int64  `json:"tokens_by_agent"`
 }
 
@@ -241,6 +264,15 @@ func (o *Objective) Measure(events []Event) Metrics {
 			if a.Integration == "conflict" || a.Integration == "tests_failed" {
 				m.IntegrationFailed++
 			}
+		}
+	}
+	for _, r := range o.Reviews {
+		count([]Attempt{r.Attempt}, false)
+		if r.Outcome != ReviewNotRun {
+			m.Reviews++
+		}
+		if r.Attempt.Usage != nil {
+			m.ReviewTokens += r.Attempt.Usage.Total()
 		}
 	}
 	for _, e := range events {

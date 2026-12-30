@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,20 +28,32 @@ const objectiveUsage = `usage: agent-orchestrator objective <command>
   approve ID [--assign TASK=AGENT]
                      Approve the plan and run it, optionally with other agents
   show ID [--json]   Show the plan, progress, token use and what needs you
-  log ID             Show the history
+  log ID [--activity]
+                     Show the history, or the tools that the agents used
+  context ID [--of NAME] [--json]
+                     List what each agent was given, or show one in full
   list               List objectives
   resume ID [--retry TASK] [--budget TOKENS]
                      Continue a stopped objective, or start failed tasks again
   replan ID --reason TEXT
                      Ask for a new plan for the unfinished tasks, or for changes
                      to a verified result
+  review ID [--agent NAME]
+                     Let an agent review the verified result
+  findings ID [--finding F1] [--json]
+                     Show the reviews, or one finding in full
+  fix ID [--finding F1]... [--agent NAME]
+                     Have findings fixed: all open defects, or the named ones
+  dismiss ID --finding F1 --reason TEXT
+                     Record that a finding needs no fix
+  memory             What later objectives of a project should know
   cancel ID          Stop it. Its work is kept
   accept ID          Merge the verified result into the current branch
   reject ID          Delete its worktrees and branches
 
 TEST_COMMAND runs the agents' code with your own permissions, outside any sandbox.`
 
-const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--test-timeout DURATION] [--agent-timeout DURATION] -- TEST_COMMAND [ARGS...]"
+const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--reviews N] [--reviewer NAME] [--test-timeout DURATION] [--agent-timeout DURATION] -- TEST_COMMAND [ARGS...]"
 
 func objectiveFolder() (string, error) {
 	cache, err := os.UserCacheDir()
@@ -67,7 +80,9 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		return r.objectiveStart(ctx, c, store, args)
 	case "list":
 		return r.objectiveList(ctx, store)
-	case "approve", "show", "log", "resume", "replan", "cancel", "accept", "reject":
+	case "memory":
+		return r.objectiveMemory(ctx, store, args)
+	case "approve", "show", "log", "resume", "replan", "cancel", "accept", "reject", "review", "findings", "fix", "dismiss", "context":
 	default:
 		return fmt.Errorf("unknown objective command %q\n%s", command, objectiveUsage)
 	}
@@ -76,7 +91,9 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 	fs.SetOutput(r.Err)
 	fs.Usage = func() { fmt.Fprintln(r.Out, objectiveUsage) }
 	var retry []string
-	var asJSON bool
+	var asJSON, tools bool
+	var agent, of string
+	var findings list
 	var budget int64 = -1
 	var reason string
 	assign := map[string]string{}
@@ -92,6 +109,22 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		})
 	case "show":
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
+	case "log":
+		fs.BoolVar(&tools, "activity", false, "show the tools that the agents used")
+	case "context":
+		fs.StringVar(&of, "of", "", "one agent's work, as listed without this option")
+		fs.BoolVar(&asJSON, "json", false, "print JSON")
+	case "review":
+		fs.StringVar(&agent, "agent", "", "the reviewer (default: the one chosen at the start)")
+	case "findings":
+		fs.Var(&findings, "finding", "show only this one, in full")
+		fs.BoolVar(&asJSON, "json", false, "print JSON")
+	case "fix":
+		fs.Var(&findings, "finding", "a finding to fix (repeatable)")
+		fs.StringVar(&agent, "agent", "", "who fixes it (default: the agent whose task it was)")
+	case "dismiss":
+		fs.Var(&findings, "finding", "a finding that needs no fix (repeatable)")
+		fs.StringVar(&reason, "reason", "", "why not")
 	case "resume":
 		fs.Func("retry", "failed or uncertain task to start again (repeatable)", func(id string) error { retry = append(retry, id); return nil })
 		fs.Int64Var(&budget, "budget", -1, "new total token budget (0: no limit)")
@@ -121,7 +154,21 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 	switch command {
 	case "show":
 		return r.objectiveShow(ctx, store, o, asJSON)
+	case "findings":
+		if len(findings) > 1 {
+			return errors.New("name one finding")
+		}
+		return r.objectiveFindings(o, findings.String(), asJSON)
+	case "context":
+		return r.objectiveContext(o, of, asJSON)
 	case "log":
+		if tools {
+			traces, err := store.Traces(ctx, id)
+			for _, t := range traces {
+				fmt.Fprintf(r.Out, "%s  %s  %-18s %s\n", t.Time.Local().Format("15:04:05"), t.Attempt, t.Kind, safe(t.Text))
+			}
+			return err
+		}
 		events, err := store.Events(ctx, id)
 		for _, event := range events {
 			r.logEvent(event)
@@ -175,6 +222,28 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		return r.objectiveAccept(ctx, store, o, human("accepted"))
 	}
 
+	if command == "review" || command == "fix" || command == "dismiss" {
+		if agent != "" {
+			name, err := domain.ParseAgentProvider(agent)
+			if err != nil {
+				return err
+			}
+			agent = string(name)
+		}
+		note, again, err := objectiveReviewStep(o, command, findings, agent, reason)
+		if err != nil {
+			return err
+		}
+		if again { // Nothing is saved if it could not start anyway.
+			if err := checkAgents(ctx, c, needed(o)); err != nil {
+				return err
+			}
+		}
+		if err := store.Save(ctx, o, human(note)); err != nil || !again {
+			return err
+		}
+		return r.runObjective(ctx, c, store, o)
+	}
 	if o.Status.Ended() || o.Status == objective.Verified && command != "replan" {
 		return fmt.Errorf("objective %s is %s", id, o.Status)
 	}
@@ -248,6 +317,8 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	fs.IntVar(&options.Attempts, "attempts", 3, "maximum attempts for each task")
 	fs.IntVar(&options.Replans, "replans", 1, "how often agents may ask for a new plan")
 	fs.IntVar(&options.Repairs, "repairs", 1, "maximum repair tasks after a failed final test")
+	fs.IntVar(&options.Reviews, "reviews", 0, "let an agent review the verified work, and again after fixes, at most this often")
+	reviewer := fs.String("reviewer", "", "the agent that reviews (default: the last of --agents)")
 	fs.Int64Var(&options.Budget, "budget", 0, "stop once this many tokens are used in total (0: no limit)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -258,7 +329,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	if strings.TrimSpace(*description) == "" || fs.NArg() == 0 {
 		return errors.New(objectiveStartUsage)
 	}
-	if options.Parallel < 1 || options.Attempts < 1 || options.Replans < 0 || options.Repairs < 0 || options.Budget < 0 || *testTimeout < 0 || *agentTimeout < 0 {
+	if options.Parallel < 1 || options.Attempts < 1 || options.Replans < 0 || options.Repairs < 0 || options.Reviews < 0 || options.Budget < 0 || *testTimeout < 0 || *agentTimeout < 0 {
 		return errors.New("--parallel and --attempts must be at least 1; the other limits must not be negative")
 	}
 	var names []domain.AgentProvider
@@ -271,7 +342,17 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 			names = append(names, name)
 		}
 	}
-	if err := checkAgents(ctx, c, names); err != nil {
+	var reviews domain.AgentProvider
+	if *reviewer != "" {
+		name, err := domain.ParseAgentProvider(*reviewer)
+		if err != nil {
+			return err
+		}
+		if reviews = name; options.Reviews == 0 {
+			return errors.New("--reviewer needs --reviews")
+		}
+	}
+	if err := checkAgents(ctx, c, needed(&objective.Objective{Agents: names, Reviewer: reviews})); err != nil {
 		return err
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
@@ -315,7 +396,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	}
 	defer lock.Close()
 	o := &objective.Objective{
-		ID: id, Description: *description, Repository: root, Base: base, Head: base, Worktrees: worktrees, Agents: names,
+		ID: id, Description: *description, Repository: root, Base: base, Head: base, Worktrees: worktrees, Agents: names, Reviewer: reviews, Project: objective.Project(ctx, root),
 		Test: fs.Args(), TestTimeout: *testTimeout, AgentTimeout: *agentTimeout, Options: options, Status: objective.Planning, CreatedAt: time.Now().UTC(),
 	}
 	created := objective.Event{Time: o.CreatedAt, Kind: objective.KindHuman, Message: "created the objective"}
@@ -340,6 +421,14 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	return r.objectiveResult(o)
 }
 
+// needed are all agents that the objective may start.
+func needed(o *objective.Objective) []domain.AgentProvider {
+	if o.Reviewer == "" || slices.Contains(o.Agents, o.Reviewer) {
+		return o.Agents
+	}
+	return append(slices.Clone(o.Agents), o.Reviewer)
+}
+
 func checkAgents(ctx context.Context, c *client.Client, names []domain.AgentProvider) error {
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -360,7 +449,7 @@ func checkAgents(ctx context.Context, c *client.Client, names []domain.AgentProv
 
 // runObjective plans or works until the objective is finished or needs a person.
 func (r Runner) runObjective(ctx context.Context, c *client.Client, store *objective.Store, o *objective.Objective) error {
-	if err := checkAgents(ctx, c, o.Agents); err != nil {
+	if err := checkAgents(ctx, c, needed(o)); err != nil {
 		return err
 	}
 	planning := o.Revise != "" || len(o.Tasks) == 0
@@ -404,7 +493,15 @@ func (r Runner) objectiveResult(o *objective.Objective) error {
 		if err := appendRunRecord(filepath.Join(folder, "runs.jsonl"), record); err != nil {
 			return err
 		}
-		fmt.Fprintf(r.Out, "\nResult    VERIFIED, not merged\nTokens    %s\nTo review: git diff %.12s %s\nTo keep:   agent-orchestrator objective accept %s\nTo change: agent-orchestrator objective replan %s --reason \"...\"\nTo drop:   agent-orchestrator objective reject %s\n", tokensText(o), o.Base, o.Branch(), o.ID, o.ID, o.ID)
+		reviewed := ""
+		if len(o.Reviews) > 0 || o.Options.Reviews > 0 {
+			r.printReviews(o)
+			reviewed = "Review    " + o.ReviewState() + "\n"
+			if open := len(openFindings(o)); open > 0 {
+				reviewed += fmt.Sprintf("          %d finding(s) are open. Read them:  agent-orchestrator objective findings %s\n          Have them fixed: agent-orchestrator objective fix %s\n", open, o.ID, o.ID)
+			}
+		}
+		fmt.Fprintf(r.Out, "\nResult    VERIFIED, not merged\nTokens    %s\n%sTo review: git diff %.12s %s\nTo keep:   agent-orchestrator objective accept %s\nTo change: agent-orchestrator objective replan %s --reason \"...\"\nTo drop:   agent-orchestrator objective reject %s\n", tokensText(o), reviewed, o.Base, o.Branch(), o.ID, o.ID, o.ID)
 		return nil
 	default:
 		fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nDetails:   agent-orchestrator objective show %s\n", strings.ToUpper(string(o.Status)), tokensText(o), o.ID)
@@ -431,6 +528,9 @@ func (r Runner) objectiveAccept(ctx context.Context, store *objective.Store, o *
 	if head != o.VerifiedCommit {
 		return fmt.Errorf("%s changed after it was verified (%.12s, now %.12s), so it was not merged", o.Branch(), o.VerifiedCommit, head)
 	}
+	if open := len(openFindings(o)); open > 0 {
+		fmt.Fprintf(r.Err, "warning: you are accepting this with %d open review finding(s)\n", open)
+	}
 	if err := r.accept(ctx, []string{"--repo", o.Repository, o.ID}); err != nil {
 		return err
 	}
@@ -454,6 +554,11 @@ func (r Runner) cancelIdle(ctx context.Context, c *client.Client, store *objecti
 	if err := stopLeftovers(ctx, c, o, true); err != nil {
 		return err
 	}
+	if o.OnlyReviewLeft() {
+		o.SkipReview("you cancelled it")
+		fmt.Fprintf(r.Out, "Cancelled the review of %s. The work itself is verified and waits for your decision.\n", o.ID)
+		return errors.Join(store.Save(ctx, o, decision), store.ClearCancel(ctx, o.ID))
+	}
 	o.Status, o.Reason = objective.Cancelled, "you cancelled it; its work is kept until you reject it"
 	fmt.Fprintf(r.Out, "Cancelled %s. Its work is kept until you use 'agent-orchestrator objective reject %s'.\n", o.ID, o.ID)
 	return store.Save(ctx, o, decision)
@@ -465,6 +570,11 @@ func stopLeftovers(ctx context.Context, c *client.Client, o *objective.Objective
 	attempts := slices.Clone(o.Planning)
 	for _, t := range o.Tasks {
 		attempts = append(attempts, t.Attempts...)
+	}
+	for _, review := range o.Reviews {
+		if review.Attempt.TaskID != "" {
+			attempts = append(attempts, review.Attempt)
+		}
 	}
 	for _, a := range attempts {
 		if a.Outcome != "unknown" && (a.Outcome != "" || !open) {
@@ -539,7 +649,11 @@ func (s serverAgents) Run(ctx context.Context, request objective.Request) object
 	}
 	id := response.Session.ID
 	request.Started(id)
-	refusals := countRefusals(ctx, s.c, id)
+	refusals := countRefusals(ctx, s.c, id, func(payload json.RawMessage) {
+		if kind, text := activity(payload); kind != "" && request.Seen != nil {
+			request.Seen(kind, text)
+		}
+	})
 	session, stopped, _, err := waitForSession(ctx, s.c, id, request.Used)
 	result := objective.Result{SessionID: id, Stopped: stopped || ctx.Err() != nil}
 	if err != nil && ctx.Err() != nil {

@@ -203,7 +203,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		if *budget > 0 {
 			limit = *budget - used.Total()
 		}
-		refusals := countRefusals(ctx, c, response.Session.ID)
+		refusals := countRefusals(ctx, c, response.Session.ID, func(json.RawMessage) {})
 		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, func(usage domain.TokenUsage) bool { return limit > 0 && usage.Total() >= limit })
 		if err != nil {
 			failure = fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
@@ -428,12 +428,13 @@ func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err e
 
 // countRefusals follows a session's events until the returned function is called.
 // The count only helps to explain a result, so a stream that fails is ignored.
-func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID) func() int {
+func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID, seen func(json.RawMessage)) func() int {
 	ctx, cancel := context.WithCancel(ctx)
 	count, done := 0, make(chan struct{})
 	go func() {
 		defer close(done)
 		_ = c.StreamEvents(ctx, id, func(event client.Event) error {
+			seen(event.Payload)
 			var request struct{ Kind, Decision string }
 			if json.Unmarshal(event.Payload, &request) == nil && request.Kind == "permission_request" && !strings.HasPrefix(request.Decision, "allow_") {
 				count++

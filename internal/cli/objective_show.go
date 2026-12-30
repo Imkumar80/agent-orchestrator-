@@ -129,6 +129,7 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 			}
 		}
 	}
+	r.printReviews(o)
 	tested := "no commit"
 	if o.VerifiedCommit != "" {
 		tested = fmt.Sprintf("commit %.12s", o.VerifiedCommit)
@@ -136,7 +137,7 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 			tested += ", but newer work was integrated since"
 		}
 	}
-	fmt.Fprintf(r.Out, "\nTests passed on  %s\nTokens           %s", tested, tokensText(o))
+	fmt.Fprintf(r.Out, "\nTests passed on  %s\nReview           %s\nTokens           %s", tested, o.ReviewState(), tokensText(o))
 	for name, tokens := range m.AgentTokens {
 		fmt.Fprintf(r.Out, "; %s %d", name, tokens)
 	}
