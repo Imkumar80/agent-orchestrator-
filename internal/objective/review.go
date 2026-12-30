@@ -53,7 +53,7 @@ type Review struct {
 	// Strayed are project files that the reviewer changed in its own copy, which
 	// is thrown away.
 	Strayed []string `json:"discarded_changes,omitempty"`
-	// Answer is kept when it could not be used, because it was paid for.
+	// Answer is kept when nothing could be taken from it, because it was paid for.
 	Answer string `json:"unusable_answer,omitempty"`
 }
 
@@ -160,7 +160,11 @@ func (o *Objective) OnlyReviewLeft() bool {
 // accepted as it was.
 func (o *Objective) SkipReview(reason string) {
 	if r := o.openReview(); r != nil {
-		r.close(ReviewFailed, reason)
+		outcome := ReviewFailed
+		if r.kept() {
+			outcome = ReviewInconclusive
+		}
+		r.close(outcome, reason)
 	}
 	for _, t := range o.Tasks {
 		if t.unfinished() {
@@ -171,6 +175,9 @@ func (o *Objective) SkipReview(reason string) {
 	o.ReviewAsked = false
 	o.Status, o.Reason = Verified, ""
 }
+
+// kept reports whether anything that the reviewer wrote was saved.
+func (r *Review) kept() bool { return len(r.Findings)+len(r.Checked)+len(r.Answer) > 0 }
 
 func (r *Review) close(outcome ReviewOutcome, reason string) {
 	r.Outcome, r.Reason = outcome, redact.Error(reason)
@@ -206,6 +213,18 @@ func (o *Objective) reviewer() domain.AgentProvider {
 	return o.Agents[len(o.Agents)-1]
 }
 
+// AgentsNeeded are all agents that may still be started. A review alone needs only
+// the reviewer.
+func (o *Objective) AgentsNeeded() []domain.AgentProvider {
+	if o.OnlyReviewLeft() && !slices.ContainsFunc(o.Tasks, (*Task).unfinished) {
+		return []domain.AgentProvider{o.reviewer()}
+	}
+	if o.Reviewer == "" || slices.Contains(o.Agents, o.Reviewer) {
+		return o.Agents
+	}
+	return append(slices.Clone(o.Agents), o.Reviewer)
+}
+
 // ReviewState says in a few words what is known from reviews about the work.
 func (o *Objective) ReviewState() string {
 	r := o.LastReview()
@@ -215,7 +234,11 @@ func (o *Objective) ReviewState() string {
 	case r != nil && r.Outcome == ReviewFindings:
 		return fmt.Sprintf("the reviewer reported %d finding(s)", len(r.Findings))
 	case r != nil:
-		return "NOT reviewed: the review is " + strings.ReplaceAll(string(r.Outcome), "_", " ")
+		text := "NOT reviewed: the review is " + strings.ReplaceAll(string(r.Outcome), "_", " ")
+		if n := len(r.Findings); n > 0 {
+			text += fmt.Sprintf(", but %d finding(s) were kept", n)
+		}
+		return text
 	case o.Options.Reviews > 0 || len(o.Reviews) > 0:
 		return "NOT reviewed since the last change"
 	}
@@ -256,15 +279,17 @@ func (e *Engine) review(ctx context.Context) {
 
 	outcome, reason := ReviewOutcome(""), ""
 	if r.Attempt.Outcome != string(domain.SessionCompleted) {
+		saved := e.saveAnswers(ctx, r)
 		result := e.run(ctx, "review", &r.Attempt, r.dir(o))
+		saved()
 		outcome, reason = e.reviewEnd(ctx, result)
 	}
 	if outcome == "" {
 		e.readReview(ctx, r)
 	} else {
-		e.change(nil, func() { r.close(outcome, reason) })
+		e.stoppedReview(ctx, r, outcome, reason)
 	}
-	if ctx.Err() != nil && context.Cause(ctx) != errCancelled && r.Outcome == ReviewFailed {
+	if ctx.Err() != nil && context.Cause(ctx) != errCancelled && outcome == ReviewFailed {
 		e.change(nil, func() { o.ReviewAsked = true }) // Resuming starts a new one.
 	}
 	text := fmt.Sprintf("REVIEW %s", strings.ToUpper(string(r.Outcome)))
@@ -358,39 +383,120 @@ func (e *Engine) copyForReview(ctx context.Context, r *Review) error {
 	return os.WriteFile(filepath.Join(dir, diffFile), []byte(diff+"\n"), 0o600)
 }
 
-// readReview takes the answer of a reviewer that completed.
-func (e *Engine) readReview(ctx context.Context, r *Review) {
-	o, dir := e.o, r.dir(e.o)
-	ctx = context.WithoutCancel(ctx) // The work is done and paid for.
-	data, err := takeAnswer(dir, reviewFile)
+type reviewAnswer struct {
+	Complete bool
+	Reason   string
+	Checked  []string
+	Findings []rawFinding
+	Remember []proposal
+}
+
+func parseReview(data []byte, err error) (answer reviewAnswer, _ error) {
 	if err == nil && data == nil {
 		err = errors.New("the reviewer wrote no answer")
-	}
-	var answer struct {
-		Complete bool
-		Reason   string
-		Checked  []string
-		Findings []rawFinding
-		Remember []proposal
 	}
 	if err == nil {
 		if err = json.Unmarshal(data, &answer); err != nil {
 			err = fmt.Errorf("its answer is not readable: %w", err)
 		}
 	}
-	strayed, strayErr := git(ctx, dir, "diff", "--name-only", r.Commit)
-	if strayErr != nil {
-		strayed = ""
+	return answer, err
+}
+
+// saveAnswers keeps what the reviewer has written so far, each time it changes,
+// so that a review that ends early is not lost. The returned function stops it.
+func (e *Engine) saveAnswers(ctx context.Context, r *Review) func() {
+	// A check that has begun must finish: cut short, it would doubt good findings.
+	ctx = context.WithoutCancel(ctx)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(e.Poll)
+		defer tick.Stop()
+		var size int64
+		var changed time.Time
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			info, err := os.Lstat(filepath.Join(r.dir(e.o), reviewFile))
+			if err != nil || info.Size() == size && info.ModTime().Equal(changed) {
+				continue
+			}
+			size, changed = info.Size(), info.ModTime()
+			// It may be half written; then a later version is read.
+			if answer, err := parseReview(readAnswer(r.dir(e.o), reviewFile)); err == nil {
+				e.keepFindings(ctx, r, answer)
+			}
+		}
+	}()
+	return func() { close(stop); <-done }
+}
+
+// stoppedReview closes a review whose reviewer did not complete, with everything
+// it had written. That is never a finished review.
+func (e *Engine) stoppedReview(ctx context.Context, r *Review, outcome ReviewOutcome, reason string) {
+	ctx = context.WithoutCancel(ctx)
+	if outcome != ReviewNotRun {
+		// The file stays, because an unknown reviewer may still use it.
+		data, err := readAnswer(r.dir(e.o), reviewFile)
+		answer, err := parseReview(data, err)
+		remark := ""
+		if err == nil {
+			remark = e.keepFindings(ctx, r, answer)
+		}
+		strayed := e.strayed(ctx, r)
+		e.change(nil, func() {
+			r.Strayed = strayed
+			if len(data) > 0 && (err != nil || len(r.Findings) == 0) {
+				r.Answer = clip(redact.Error(string(data)), maxDiffBytes)
+			}
+		})
+		if e.workChanged(ctx, r) {
+			reason += "; " + workChangedReason
+		} else if r.kept() {
+			reason += "; what it had written until then was kept"
+			if remark != "" {
+				reason += ". Its own remark: " + remark
+			}
+			if outcome == ReviewFailed {
+				outcome = ReviewInconclusive
+			}
+		}
 	}
+	e.change(nil, func() { r.close(outcome, reason) })
+}
+
+// strayed lists project files that the reviewer changed in its copy.
+func (e *Engine) strayed(ctx context.Context, r *Review) []string {
+	names, err := git(ctx, r.dir(e.o), "diff", "--name-only", r.Commit)
+	if err != nil || names == "" {
+		return nil
+	}
+	return strings.Split(names, "\n")
+}
+
+const workChangedReason = "the verified work changed during the review; do not accept it before you know why"
+
+// workChanged reports whether the project itself is not as it was verified.
+func (e *Engine) workChanged(ctx context.Context, r *Review) bool {
 	// The clone keeps honest mistakes away. An agent without a sandbox could
 	// still have reached the project itself.
-	main := filepath.Join(o.Worktrees, o.ID)
+	main := filepath.Join(e.o.Worktrees, e.o.ID)
 	head, headErr := git(ctx, main, "rev-parse", "HEAD")
 	touched, touchedErr := git(ctx, main, "status", "--porcelain", "--untracked-files=no")
-	if headErr != nil || touchedErr != nil || head != r.Commit || touched != "" {
-		e.change(nil, func() {
-			r.close(ReviewFailed, "the verified work changed during the review; do not accept it before you know why")
-		})
+	return headErr != nil || touchedErr != nil || head != r.Commit || touched != ""
+}
+
+// readReview takes the answer of a reviewer that completed.
+func (e *Engine) readReview(ctx context.Context, r *Review) {
+	ctx = context.WithoutCancel(ctx) // The work is done and paid for.
+	data, err := takeAnswer(r.dir(e.o), reviewFile)
+	answer, err := parseReview(data, err)
+	if e.workChanged(ctx, r) {
+		e.change(nil, func() { r.close(ReviewFailed, workChangedReason) })
 		return
 	}
 	if err != nil {
@@ -400,9 +506,38 @@ func (e *Engine) readReview(ctx context.Context, r *Review) {
 		})
 		return
 	}
-	number := 0
+	reason := e.keepFindings(ctx, r, answer)
+	outcome := ReviewInconclusive
+	switch {
+	case slices.ContainsFunc(r.Findings, (*Finding).Actionable):
+		outcome = ReviewFindings
+		if !answer.Complete {
+			reason = strings.TrimSpace("the review is not complete. " + reason)
+		}
+	case answer.Complete:
+		outcome = ReviewPassed
+	case reason == "":
+		reason = "the reviewer did not say that it finished"
+	}
+	strayed := e.strayed(ctx, r)
+	e.change(nil, func() {
+		r.Strayed = strayed
+		r.close(outcome, reason)
+	})
+	if len(r.Strayed) > 0 {
+		e.change(say("review", "note: the reviewer changed %s in its own copy; that was thrown away", strings.Join(r.Strayed, ", ")), nil)
+	}
+	e.propose(ctx, "review", r.Attempt.TaskID, r.Commit, answer.Remember)
+}
+
+// keepFindings checks and saves the findings of an answer in place of those of an
+// earlier version of it. It returns the reviewer's remark about its work.
+func (e *Engine) keepFindings(ctx context.Context, r *Review, answer reviewAnswer) string {
+	o, number := e.o, 0
 	for _, earlier := range o.Reviews {
-		number += len(earlier.Findings)
+		if earlier != r {
+			number += len(earlier.Findings)
+		}
 	}
 	var findings []*Finding
 	reason := clip(answer.Reason, maxSummary)
@@ -419,34 +554,15 @@ func (e *Engine) readReview(ctx context.Context, r *Review) {
 		f.ID, f.Review = fmt.Sprintf("F%d", number), r.Attempt.TaskID
 		findings = append(findings, f)
 	}
-	outcome := ReviewInconclusive
-	switch {
-	case slices.ContainsFunc(findings, (*Finding).Actionable):
-		outcome = ReviewFindings
-		if !answer.Complete {
-			reason = strings.TrimSpace("the review is not complete. " + reason)
-		}
-	case answer.Complete:
-		outcome = ReviewPassed
-	case reason == "":
-		reason = "the reviewer did not say that it finished"
-	}
 	e.change(nil, func() {
-		r.Findings = findings
+		r.Findings, r.Checked = findings, nil
 		for i, name := range answer.Checked {
 			if i < 100 {
 				r.Checked = append(r.Checked, clip(redact.Error(name), 200))
 			}
 		}
-		if strayed != "" {
-			r.Strayed = strings.Split(strayed, "\n")
-		}
-		r.close(outcome, reason)
 	})
-	if len(r.Strayed) > 0 {
-		e.change(say("review", "note: the reviewer changed %s in its own copy; that was thrown away", strings.Join(r.Strayed, ", ")), nil)
-	}
-	e.propose(ctx, "review", r.Attempt.TaskID, r.Commit, answer.Remember)
+	return reason
 }
 
 // rawFinding accepts numbers and texts alike, because models mix them.
@@ -649,7 +765,7 @@ func (o *Objective) reviewPrompt(ctx context.Context) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Independently inspect this implementation. Identify correctness defects, requirement mismatches, regressions, security problems and missing verification. Prioritise evidence over speculation. Do not modify the repository.\n\nOther agents wrote the code. Passing tests do not show that it is right: look for what the tests do not cover, such as several users at once, failures halfway, limits, and whether documented commands work.\n\nThe objective:\n%s\n\nIt was divided into these tasks:\n", clip(o.Description, maxDiffBytes))
+	fmt.Fprintf(&b, "Independently inspect this implementation. Identify correctness defects, requirement mismatches, regressions, security problems and missing verification. Prioritise evidence over speculation. Do not modify the repository.\n\nOther agents wrote the code. Passing tests do not show that it is right.\n\nThe objective:\n%s\n\nIt was divided into these tasks:\n", clip(o.Description, maxDiffBytes))
 	for _, t := range o.Tasks {
 		if t.Status != TaskIntegrated {
 			continue
@@ -697,9 +813,10 @@ Write your answer to the file %s in the current directory, and write no other fi
   "suggested_verification": "a test or check that would prove it"
  }]}
 
+- Write the file as soon as you have a first finding, and again after each further one, with "complete" set to false. If you are stopped, only what is in the file is kept.
 - An empty list is a good answer if you find nothing. Do not invent findings.
 - Use "informational" for style and suggestions.
-- "complete" is false if you could not look at everything that matters.
+- Set "complete" to true at the very end, and only if you looked at everything that matters.
 %s`, reviewFile, rememberRule)
 	return b.String(), nil
 }

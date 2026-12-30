@@ -22,6 +22,14 @@ live in a database that older builds cannot open once it is upgraded.
   their own, as far as Git is concerned.
 - **Findings are checked by code.** Without a quote that is in the reviewed
   commit, a finding is a concern, not a defect.
+- **Answers are saved while the reviewer works,** and kept if it is stopped. Such a
+  review is inconclusive or unknown, never passed.
+- **The fixed instructions name no kind of bug to look for.** An earlier version did,
+  which would have made it look better than it is. A test compares them with a copy.
+- **A review stops before a request that would not fit the budget.** The adapter
+  estimates tokens from ACP `usage_update` notifications until the agent reports its
+  total, and marks them as estimated. The updates name no request, so it uses their
+  order. `run --budget` and the dashboard use the same numbers.
 - **Fixes need a person,** and are ordinary tasks with ordinary tests.
 - **Project memory is in `objectives.db`** (version 2 of that file), next to the
   objectives it comes from. History is read from the saved objectives, not copied.

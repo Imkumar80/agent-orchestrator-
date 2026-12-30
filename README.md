@@ -366,7 +366,7 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 - **ACP agents differ** in modes, permission requests, cancellation and token reports. Each agent and version needs its own test.
 - **Events are live only.** They are not stored or replayed after a disconnect or restart.
 - **Recovery does not resume a session.** An interrupted agent must be started again. An objective keeps its finished tasks and asks you before it repeats one whose end is unknown.
-- **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report it at the end of a turn, so `--budget` is checked only between attempts, and a cancelled turn may report nothing.
+- **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report the total at the end of a turn. Until then it is estimated from the updates that Claude and Codex send over ACP, so `--budget` can stop both during a run. Estimates are marked, can be too high or too low, and are not a bill. For an agent without such updates, `--budget` is checked only between attempts. A cancelled turn may report no total.
 - **`/health`** shows only that the server is alive, not that a provider is ready.
 - **Experimental:** `objective`, Antigravity and `run --context`.
 

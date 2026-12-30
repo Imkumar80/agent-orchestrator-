@@ -183,13 +183,14 @@ func (o *Objective) task(id string) *Task {
 }
 
 // Usage adds up all attempts, including planning. Known is false when at least
-// one attempt did not report its tokens.
+// one attempt did not report its total tokens.
 func (o *Objective) Usage() (total domain.TokenUsage, known bool) {
 	known = true
 	add := func(attempts []Attempt) {
 		for _, a := range attempts {
 			if a.Usage != nil {
 				total = total.Add(*a.Usage)
+				known = known && !a.Usage.Estimated
 			} else if a.Outcome != "" && a.Outcome != "not_started" {
 				known = false
 			}

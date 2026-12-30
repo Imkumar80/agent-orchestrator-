@@ -60,10 +60,10 @@ func (r Runner) objectiveList(ctx context.Context, store *objective.Store) error
 		fmt.Fprintln(r.Out, "No objectives.")
 		return nil
 	}
-	fmt.Fprintf(r.Out, "%-18s %-18s %-9s %10s  %s\n", "OBJECTIVE", "STATUS", "TASKS", "TOKENS", "DESCRIPTION")
+	fmt.Fprintf(r.Out, "%-18s %-18s %-9s %18s  %s\n", "OBJECTIVE", "STATUS", "TASKS", "TOKENS", "DESCRIPTION")
 	for _, o := range all {
 		m := o.Measure(nil)
-		fmt.Fprintf(r.Out, "%-18s %-18s %-9s %10d  %.60s\n", o.ID, o.Status, fmt.Sprintf("%d/%d", m.Integrated, m.Tasks), m.Usage.Total(), safe(o.Description))
+		fmt.Fprintf(r.Out, "%-18s %-18s %-9s %18s  %.60s\n", o.ID, o.Status, fmt.Sprintf("%d/%d", m.Integrated, m.Tasks), m.Usage.TotalText(), safe(o.Description))
 	}
 	return nil
 }
@@ -147,5 +147,8 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 	}
 	fmt.Fprintf(r.Out, "\nBudget           %s\nRetries          %d (%d tokens)\nFailed tests     %d; failed integrations %d\nWorking time     %s\nYour decisions   %d\n",
 		budget, m.Retries, m.RetryTokens, m.TestsFailed, m.IntegrationFailed, (time.Duration(m.Seconds) * time.Second).String(), m.Interventions)
+	if m.Usage.Estimated {
+		fmt.Fprintln(r.Out, "Some of these token counts are estimates, because an agent did not report a total.")
+	}
 	return nil
 }

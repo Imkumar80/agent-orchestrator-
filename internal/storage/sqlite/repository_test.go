@@ -410,7 +410,7 @@ func TestTokenUsageRoundTripsAndStaysAbsentWhenUnreported(t *testing.T) {
 	if got, err := repo.Get(ctx, session.ID); err != nil || got.Usage != nil {
 		t.Fatalf("unreported usage = %+v, %v; want nil", got.Usage, err)
 	}
-	want := domain.TokenUsage{InputTokens: 10, CachedInputTokens: 8, CacheWriteInputTokens: 1, OutputTokens: 5, ReasoningOutputTokens: 2}
+	want := domain.TokenUsage{InputTokens: 10, CachedInputTokens: 8, CacheWriteInputTokens: 1, OutputTokens: 5, ReasoningOutputTokens: 2, Estimated: true}
 	session.Usage = &want
 	if err := repo.Update(ctx, session); err != nil {
 		t.Fatal(err)

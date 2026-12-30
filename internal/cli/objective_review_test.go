@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/objective"
 )
 
 func TestObjectiveReviewFixAndMemory(t *testing.T) {
@@ -97,4 +101,71 @@ func TestActivityKeepsToolUseOnly(t *testing.T) {
 			t.Errorf("%s = %q", payload, kind+": "+text)
 		}
 	}
+}
+
+func TestReviewStoppedByItsBudgetAndReviewerAlone(t *testing.T) {
+	interval := runPollInterval
+	runPollInterval = 20 * time.Millisecond
+	t.Cleanup(func() { runPollInterval = interval })
+	repo, dir := runTestRepository(t), t.TempDir()
+	mustGit(t, repo, "config", "user.name", "t")
+	mustGit(t, repo, "config", "user.email", "t@example.invalid")
+	mustGit(t, repo, "config", "commit.gpgsign", "false")
+	address, _, _ := startFakeAgentServer(t, repo, "TestObjectiveAgent", map[string]string{"ORCH_OBJECTIVE_AGENT": dir})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	do := func(want string, args ...string) string {
+		t.Helper()
+		var out strings.Builder
+		err := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}.Run(ctx, append([]string{"--server", "http://" + address, "objective"}, args...))
+		if text := out.String() + fmt.Sprint(err); !strings.Contains(text, want) {
+			t.Fatalf("%v: %v, want %q\n%s", args, err, want, out.String())
+		}
+		return out.String()
+	}
+	plan := dir + "/plan.json"
+	writeFile(t, plan, `{"tasks":[{"id":"join","objective":"fix the code","files":["code.txt"]}]}`)
+	start := func(options ...string) string {
+		t.Helper()
+		args := append([]string{"start", "--description", "fix it", "--agents", "opencode", "--repo", repo, "--yes", "--plan", plan}, options...)
+		return objectiveID.FindString(do("VERIFIED, not merged", append(args, "--", os.Args[0], "-test.run=^TestRunGateHelper$")...))
+	}
+
+	writeFile(t, dir+"/hang-review", "")
+	id := start("--reviews", "1", "--budget", "10000")
+	shown := do("INCONCLUSIVE", "findings", id)
+	for _, want := range []string{"estimated 5000 tokens", "of about 5000 tokens would pass the token budget (estimated 6000 of 10000 used)", "not opened: right.txt", "found before the stop"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("missing %q:\n%s", want, shown)
+		}
+	}
+	do("NOT reviewed: the review is inconclusive, but 1 finding(s) were kept", "show", id)
+	do("Some of these token counts are estimates", "show", id)
+	do("estimated 6000", "list")
+
+	// The coding agent of this objective is no longer enabled on the server.
+	if err := os.Remove(dir + "/hang-review"); err != nil {
+		t.Fatal(err)
+	}
+	id = start()
+	folder, err := objectiveFolder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := objective.OpenStore(ctx, folder+"/objectives.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := store.Load(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Agents = []domain.AgentProvider{"codex"}
+	if err := errors.Join(store.Save(ctx, o), store.Close()); err != nil {
+		t.Fatal(err)
+	}
+	do(`provider "codex" is not enabled`, "review", id)
+	do("review 1 of", "review", id, "--agent", "opencode")
+	do(`provider "codex" is not enabled`, "fix", id, "--finding", "F1")
+	do(`provider "codex" is not enabled`, "replan", id, "--reason", "more")
 }

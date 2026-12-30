@@ -235,7 +235,7 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 			return err
 		}
 		if again { // Nothing is saved if it could not start anyway.
-			if err := checkAgents(ctx, c, needed(o)); err != nil {
+			if err := checkAgents(ctx, c, o.AgentsNeeded()); err != nil {
 				return err
 			}
 		}
@@ -352,7 +352,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 			return errors.New("--reviewer needs --reviews")
 		}
 	}
-	if err := checkAgents(ctx, c, needed(&objective.Objective{Agents: names, Reviewer: reviews})); err != nil {
+	if err := checkAgents(ctx, c, (&objective.Objective{Agents: names, Reviewer: reviews}).AgentsNeeded()); err != nil {
 		return err
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
@@ -421,14 +421,6 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	return r.objectiveResult(o)
 }
 
-// needed are all agents that the objective may start.
-func needed(o *objective.Objective) []domain.AgentProvider {
-	if o.Reviewer == "" || slices.Contains(o.Agents, o.Reviewer) {
-		return o.Agents
-	}
-	return append(slices.Clone(o.Agents), o.Reviewer)
-}
-
 func checkAgents(ctx context.Context, c *client.Client, names []domain.AgentProvider) error {
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -449,7 +441,7 @@ func checkAgents(ctx context.Context, c *client.Client, names []domain.AgentProv
 
 // runObjective plans or works until the objective is finished or needs a person.
 func (r Runner) runObjective(ctx context.Context, c *client.Client, store *objective.Store, o *objective.Objective) error {
-	if err := checkAgents(ctx, c, needed(o)); err != nil {
+	if err := checkAgents(ctx, c, o.AgentsNeeded()); err != nil {
 		return err
 	}
 	planning := o.Revise != "" || len(o.Tasks) == 0
@@ -512,9 +504,9 @@ func (r Runner) objectiveResult(o *objective.Objective) error {
 func tokensText(o *objective.Objective) string {
 	usage, known := o.Usage()
 	if known {
-		return usageText(usage)
+		return usage.Text()
 	}
-	return usageText(usage) + ", some not reported"
+	return usage.Text() + ", some not reported"
 }
 
 func (r Runner) objectiveAccept(ctx context.Context, store *objective.Store, o *objective.Objective, decision objective.Event) error {

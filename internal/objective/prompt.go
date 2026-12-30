@@ -42,6 +42,12 @@ type report struct {
 // nil when there is none. A link could point outside the worktree, so only a
 // regular file is read.
 func takeAnswer(dir, name string) ([]byte, error) {
+	data, err := readAnswer(dir, name)
+	return data, errors.Join(err, os.RemoveAll(filepath.Join(dir, name)))
+}
+
+// readAnswer is takeAnswer for a file that the agent may still change.
+func readAnswer(dir, name string) ([]byte, error) {
 	file := filepath.Join(dir, name)
 	info, err := os.Lstat(file)
 	if errors.Is(err, os.ErrNotExist) {
@@ -51,7 +57,6 @@ func takeAnswer(dir, name string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		_ = os.RemoveAll(file)
 		return nil, fmt.Errorf("%s is not a regular file", name)
 	}
 	opened, err := os.Open(file)
@@ -63,7 +68,7 @@ func takeAnswer(dir, name string) ([]byte, error) {
 	if err == nil && len(data) > maxAnswerBytes {
 		err = fmt.Errorf("%s is larger than %d bytes", name, maxAnswerBytes)
 	}
-	return plainText(data), errors.Join(err, os.Remove(file))
+	return plainText(data), err
 }
 
 // plainText returns UTF-8 without a byte order mark. Windows PowerShell, which

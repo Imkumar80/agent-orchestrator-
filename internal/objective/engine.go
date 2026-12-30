@@ -74,7 +74,7 @@ type Engine struct {
 	o  *Objective
 	mu sync.Mutex // Guards o and the fields below.
 	// live is the usage of running sessions, which is not in o yet.
-	live    map[domain.TaskID]int64
+	live    map[domain.TaskID]domain.TokenUsage
 	hold    string // Why no more work may start.
 	budget  bool   // hold is about the budget, so running agents stop too.
 	fatal   error
@@ -177,7 +177,7 @@ func (e *Engine) Run(ctx context.Context, o *Objective) error {
 }
 
 func (e *Engine) begin(ctx context.Context, o *Objective) (context.Context, func()) {
-	e.o, e.live, e.gate = o, map[domain.TaskID]int64{}, make(chan struct{}, 1)
+	e.o, e.live, e.gate = o, map[domain.TaskID]domain.TokenUsage{}, make(chan struct{}, 1)
 	e.hold, e.budget, e.fatal = "", false, nil
 	if o.Project == "" {
 		o.Project = Project(ctx, o.Repository)
@@ -295,20 +295,35 @@ func (e *Engine) startable(ctx context.Context) []*Task {
 	return start
 }
 
+// spent is the usage of all attempts, including those that are running.
+func (e *Engine) spent() (domain.TokenUsage, bool) {
+	total, known := e.o.Usage()
+	for _, usage := range e.live {
+		total = total.Add(usage)
+	}
+	return total, known
+}
+
+// reserve ends the budget early if a request of the expected size does not fit.
+// Reviews use it, because what they found is saved as they work. It must be
+// called with e.mu held.
+func (e *Engine) reserve(next int64) {
+	total, _ := e.spent()
+	if limit := e.o.Options.Budget; limit > 0 && next > 0 && total.Total()+next > limit {
+		e.budget, e.hold = true, fmt.Sprintf("its next request of about %d tokens would pass the token budget (%s of %d used)", next, total.TotalText(), limit)
+	}
+}
+
 // overBudget must be called with e.mu held.
 func (e *Engine) overBudget() bool {
 	if e.budget || e.o.Options.Budget == 0 {
 		return e.budget
 	}
-	used, known := e.o.Usage()
-	total := used.Total()
-	for _, tokens := range e.live {
-		total += tokens
-	}
-	if total >= e.o.Options.Budget {
-		e.budget, e.hold = true, fmt.Sprintf("the token budget is used up (%d of %d); resume with a higher --budget", total, e.o.Options.Budget)
+	total, known := e.spent()
+	if total.Total() >= e.o.Options.Budget {
+		e.budget, e.hold = true, fmt.Sprintf("the token budget is used up (%s of %d); resume with a higher --budget", total.TotalText(), e.o.Options.Budget)
 	} else if !known {
-		e.budget, e.hold = true, "an agent did not report its tokens, so the budget cannot be enforced; resume with --budget 0 to go on without one"
+		e.budget, e.hold = true, "an agent did not report its total tokens, so the budget cannot be enforced; resume with --budget 0 to go on without one"
 	}
 	return e.budget
 }
@@ -417,7 +432,10 @@ func (e *Engine) run(ctx context.Context, name string, a *Attempt, dir string) R
 		Used: func(usage domain.TokenUsage) bool {
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			e.live[a.TaskID] = usage.Total()
+			e.live[a.TaskID] = usage
+			if r := e.o.openReview(); r != nil && a == &r.Attempt && !e.overBudget() {
+				e.reserve(usage.NextRequestTokens)
+			}
 			return e.overBudget()
 		},
 		Seen: func(kind, text string) {
@@ -428,7 +446,7 @@ func (e *Engine) run(ctx context.Context, name string, a *Attempt, dir string) R
 	result.TimedOut = result.Stopped && outside.Err() == nil && ctx.Err() != nil
 	tokens := "tokens not reported"
 	if result.Usage != nil {
-		tokens = fmt.Sprintf("%d tokens", result.Usage.Total())
+		tokens = result.Usage.TotalText() + " tokens"
 	}
 	events := say(name, "the agent ended: %s (%s)", result.Outcome, tokens)
 	if result.Refusals > 0 {

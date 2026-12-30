@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
@@ -100,8 +101,11 @@ func TestReviewWithoutAUsableResultIsNeverAPass(t *testing.T) {
 		"not JSON":        {answer: "looks good to me", want: ReviewInconclusive},
 		"empty":           {answer: `{}`, want: ReviewInconclusive},
 		"not complete":    {answer: `{"complete":false,"reason":"too large"}`, want: ReviewInconclusive},
-		"agent failed":    {answer: `{"complete":true}`, result: Result{Outcome: "failed", Err: errors.New("quota")}, want: ReviewFailed},
-		"timeout":         {answer: `{"complete":true}`, result: Result{Outcome: "interrupted", Stopped: true}, want: ReviewFailed},
+		"agent failed":    {result: Result{Outcome: "failed", Err: errors.New("quota")}, want: ReviewFailed},
+		"stopped":         {result: Result{Outcome: "interrupted", Stopped: true}, want: ReviewFailed},
+		"failed, saved":   {answer: `{"complete":true}`, result: Result{Outcome: "failed", Err: errors.New("quota")}, want: ReviewInconclusive},
+		"stopped, saved":  {answer: `{"complete":true}`, result: Result{Outcome: "interrupted", Stopped: true}, want: ReviewInconclusive},
+		"half written":    {answer: `{"complete":true,"find`, result: Result{Outcome: "interrupted", Stopped: true}, want: ReviewInconclusive},
 		"unknown":         {result: Result{Outcome: "unknown", Err: errors.New("lost")}, want: ReviewUnknown},
 		"server restart":  {result: Result{Outcome: "interrupted"}, want: ReviewUnknown},
 		"no server":       {result: Result{Outcome: "not_started", Err: ErrNoServer}, want: ReviewNotRun},
@@ -316,7 +320,7 @@ func TestBudgetAppliesToReviews(t *testing.T) {
 	f.agents.act = func(ctx context.Context, task string, attempt int, r Request) Result {
 		result := act(ctx, task, attempt, r)
 		if task == "review" {
-			if !r.Used(domain.TokenUsage{InputTokens: 60}) {
+			if !r.Used(domain.TokenUsage{InputTokens: 60, Estimated: true}) {
 				t.Error("the running reviewer was not stopped at the budget")
 			}
 			return Result{Outcome: "interrupted", Stopped: true}
@@ -324,7 +328,184 @@ func TestBudgetAppliesToReviews(t *testing.T) {
 		return result
 	}
 	f.run(Verified)
-	f.outcome(1, ReviewFailed)
+	if r := f.outcome(1, ReviewInconclusive); !strings.Contains(r.Reason, "the token budget is used up (estimated 160 of 150)") {
+		t.Errorf("reason = %q", r.Reason)
+	}
+}
+
+func TestReviewIsStoppedBeforeARequestThatDoesNotFit(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		next int64
+		stop bool
+	}{{0, false}, {40, false}, {41, true}} {
+		f := reviewed(t, 1, defect)
+		f.o.Options.Budget = 200 // The task uses 100 and the review 60 so far.
+		act := f.agents.act
+		f.agents.act = func(ctx context.Context, task string, attempt int, r Request) Result {
+			result := act(ctx, task, attempt, r)
+			usage := domain.TokenUsage{InputTokens: 60, Estimated: true, NextRequestTokens: c.next}
+			if task != "review" {
+				if r.Used(domain.TokenUsage{InputTokens: 60, NextRequestTokens: 1000}) {
+					t.Error("a coding agent was stopped before the budget was used up")
+				}
+			} else if stop := r.Used(usage); stop != c.stop {
+				t.Errorf("next request of %d: stopped = %t", c.next, stop)
+			} else if stop {
+				return Result{Outcome: "interrupted", Stopped: true, Usage: &usage}
+			}
+			return result
+		}
+		f.run(Verified)
+		if !c.stop {
+			f.outcome(1, ReviewFindings)
+			continue
+		}
+		r := f.outcome(1, ReviewInconclusive)
+		if len(r.Findings) != 1 || !strings.Contains(r.Reason, "would pass the token budget (estimated 160 of 200 used)") {
+			t.Errorf("%d findings, %q", len(r.Findings), r.Reason)
+		}
+		if _, known := f.o.Usage(); known {
+			t.Error("an estimate counts as reported by the agent")
+		}
+	}
+}
+
+func TestFindingsAreSavedWhileTheReviewerWorks(t *testing.T) {
+	t.Parallel()
+	const second = `{"kind":"concern","severity":"low","description":"a second thing"}`
+	f := reviewed(t, 1, "")
+	f.engine.Poll = 5 * time.Millisecond
+	saved := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			o, err := f.store.Load(context.Background(), f.o.ID)
+			if err == nil && len(o.Reviews) == 1 && len(o.Reviews[0].Findings) == want {
+				if o.Reviews[0].Outcome != "" {
+					t.Errorf("a running review is %s", o.Reviews[0].Outcome)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d findings were not saved: %v", want, err)
+			}
+		}
+	}
+	act := f.agents.act
+	f.agents.act = func(ctx context.Context, task string, attempt int, r Request) Result {
+		if task != "review" {
+			return act(ctx, task, attempt, r)
+		}
+		partial := strings.Replace(defect, `"complete":true`, `"complete":false,"reason":"api/y was not opened"`, 1)
+		write(t, r.Dir, reviewFile, partial)
+		saved(1)
+		write(t, r.Dir, reviewFile, strings.TrimSuffix(partial, "]}")+","+second+"]}")
+		saved(2)
+		write(t, r.Dir, reviewFile, partial[:100]) // Stopped in the middle of writing.
+		return Result{Outcome: "unknown", Err: errors.New("lost")}
+	}
+	f.run(Verified)
+	r := f.outcome(1, ReviewUnknown)
+	if len(r.Findings) != 2 || r.Findings[0].ID != "F1" || r.Findings[0].Kind != KindDefect || r.Findings[1].ID != "F2" || r.Answer == "" {
+		t.Errorf("kept %d findings, answer %q", len(r.Findings), r.Answer)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir(f.o), reviewFile)); err != nil {
+		t.Errorf("the file of a reviewer that may still work was removed: %v", err)
+	}
+	if state := f.o.ReviewState(); !strings.Contains(state, "NOT reviewed") || !strings.Contains(state, "2 finding(s) were kept") {
+		t.Errorf("state = %q", state)
+	}
+}
+
+func TestStoppingDoesNotSpoilTheCheckOfAFinding(t *testing.T) {
+	t.Parallel()
+	f := reviewed(t, 1, defect)
+	f.engine.Poll = time.Millisecond
+	f.run(Verified)
+	r, checked := f.o.Reviews[0], 0
+	if err := os.MkdirAll(r.dir(f.o), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, r.dir(f.o), reviewFile, defect)
+	for i := range 40 {
+		r.Findings = nil
+		stop := f.engine.saveAnswers(context.Background(), r)
+		time.Sleep(time.Duration(i) * time.Millisecond)
+		stop()
+		if len(r.Findings) > 0 {
+			if checked++; r.Findings[0].Kind != KindDefect {
+				t.Fatalf("finding = %+v", r.Findings[0])
+			}
+		}
+	}
+	if checked == 0 {
+		t.Error("nothing was checked")
+	}
+}
+
+func TestStoppedReviewStillNoticesChangedWork(t *testing.T) {
+	t.Parallel()
+	f := reviewed(t, 1, `{"complete":true}`)
+	act := f.agents.act
+	f.agents.act = func(ctx context.Context, task string, attempt int, r Request) Result {
+		act(ctx, task, attempt, r)
+		if task != "review" {
+			return Result{}
+		}
+		write(t, filepath.Join(f.o.Worktrees, f.o.ID), "api/x", "tampered")
+		return Result{Outcome: "interrupted", Stopped: true}
+	}
+	f.run(Verified)
+	if r := f.outcome(1, ReviewFailed); !strings.Contains(r.Reason, "changed during the review") {
+		t.Errorf("reason = %q", r.Reason)
+	}
+}
+
+// The fixed part of the prompt must not tell the reviewer which kind of defect to
+// expect. Change this copy only after checking that.
+func TestReviewInstructionsGiveNoHints(t *testing.T) {
+	t.Parallel()
+	o := &Objective{Description: "OBJECTIVE", Repository: t.TempDir(), Base: "HEAD", Head: "HEAD",
+		Tasks: []*Task{{Status: TaskIntegrated, PlannedTask: PlannedTask{ID: "a", Objective: "TASK", Acceptance: []string{"CRITERION"}}}}}
+	mustGit(t, o.Repository, "init", "-q")
+	mustGit(t, o.Repository, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "seed")
+	got, err := o.reviewPrompt(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("testdata/review_prompt.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != strings.ReplaceAll(string(want), "\r\n", "\n") {
+		t.Errorf("the instructions changed:\n%s", got)
+	}
+}
+
+func TestAReviewAloneNeedsOnlyTheReviewer(t *testing.T) {
+	t.Parallel()
+	f := reviewed(t, 1, defect)
+	f.o.Reviewer = "gemini"
+	all := []domain.AgentProvider{"codex", "claude", "gemini"}
+	if got := f.o.AgentsNeeded(); !slices.Equal(got, all) {
+		t.Errorf("before the work: %v", got)
+	}
+	f.run(Verified)
+	f.o.ReviewAsked = true
+	if got := f.o.AgentsNeeded(); !slices.Equal(got, all[2:]) {
+		t.Errorf("for a review: %v", got)
+	}
+	if _, err := f.o.Fix(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.o.AgentsNeeded(); !slices.Equal(got, all) {
+		t.Errorf("for a fix: %v", got)
+	}
+	f.o.SkipReview("test")
+	f.o.Ask("something else")
+	if got := f.o.AgentsNeeded(); !slices.Equal(got, all) {
+		t.Errorf("for a new plan: %v", got)
+	}
 }
 
 func TestReviewSurvivesARestart(t *testing.T) {

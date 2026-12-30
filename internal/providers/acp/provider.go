@@ -121,7 +121,8 @@ type execution struct {
 	faultSignal         chan struct{}
 	faultOnce           sync.Once
 	stopReason          protocol.StopReason
-	usage               *domain.TokenUsage
+	usage               *domain.TokenUsage // What the agent reported at the end.
+	estimate            usageEstimate      // Until then.
 	root                process.Outcome
 	rootObserved        bool
 	terminationFallback bool
@@ -425,7 +426,8 @@ func (p *Provider) Wait(ctx context.Context, ref ports.SessionRef) error {
 	}
 }
 
-// Usage returns the tokens the agent reported with its prompt response.
+// Usage returns the tokens the agent reported with its prompt response. Before
+// that, or if it reported none, it returns an estimate.
 func (p *Provider) Usage(ref ports.SessionRef) (domain.TokenUsage, bool) {
 	r, err := p.get(ref)
 	if err != nil {
@@ -433,10 +435,14 @@ func (p *Provider) Usage(ref ports.SessionRef) (domain.TokenUsage, bool) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.usage == nil {
-		return domain.TokenUsage{}, false
+	if r.usage != nil {
+		return *r.usage, true
 	}
-	return *r.usage, true
+	usage, known := r.estimate.usage()
+	if r.finalizing {
+		usage.NextRequestTokens = 0
+	}
+	return usage, known
 }
 
 // parseUsage reads the unstable ACP usage extension. Agents disagree on whether

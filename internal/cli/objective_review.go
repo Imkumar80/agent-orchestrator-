@@ -100,7 +100,7 @@ func (r Runner) printReviews(o *objective.Objective) {
 		}
 		cost := "tokens not reported"
 		if review.Attempt.Usage != nil {
-			cost = fmt.Sprintf("%d tokens", review.Attempt.Usage.Total())
+			cost = review.Attempt.Usage.TotalText() + " tokens"
 		}
 		if review.Outcome == objective.ReviewNotRun {
 			cost = "no tokens"
@@ -110,6 +110,9 @@ func (r Runner) printReviews(o *objective.Objective) {
 		fmt.Fprintf(r.Out, "\nReview %d  %s by %s (%s; %s; model and price not reported)\n", review.Round, strings.ToUpper(strings.ReplaceAll(outcome, "_", " ")), review.Attempt.Agent, about, cost)
 		if review.Reason != "" {
 			fmt.Fprintf(r.Out, "  %s\n", safe(review.Reason))
+		}
+		if review.Answer != "" {
+			fmt.Fprintf(r.Out, "  what it wrote could not be used; it is kept as unusable_answer: agent-orchestrator objective findings %s --json\n", o.ID)
 		}
 		if len(review.Checked) > 0 {
 			fmt.Fprintf(r.Out, "  it says it read: %s\n", safe(strings.Join(review.Checked, ", ")))

@@ -85,12 +85,23 @@ agent-orchestrator objective fix OBJECTIVE_ID --finding F2 --finding F3
 agent-orchestrator objective dismiss OBJECTIVE_ID --finding F4 --reason "intended"
 ```
 
-**Reviews and fixes have only been tested with fake agents.** How good a real
-model's reviews are is not known.
+**One real review was run** (Claude Haiku 5.5, 167,600 tokens reported), before the
+reviewer was asked to save its answer step by step. It was stopped by its budget, so
+it was inconclusive. Everything else about reviews was tested with fake agents. The
+token estimate was checked against that review, but with an order rebuilt from its
+saved transcript, not with recorded usage updates. In two later small runs it was
+recorded live and matched the reported total (Claude 114,988, Codex 69,660). How good a real model's reviews
+are is not known.
 
 - **The reviewer starts fresh.** It gets the objective, the tasks with their
   conditions, the change, the test output, earlier findings and the project's
-  memory. It does not get what the coding agents said about their work.
+  memory. It does not get what the coding agents said about their work. The fixed
+  instructions do not say which kind of bug to expect, but the objective, earlier
+  findings or approved memories may. `objective context` shows exactly what it got.
+- **Only the reviewer must be enabled** on the server when nothing but a review is
+  left. Fixes and new plans still need all agents of the objective.
+- **What it writes is saved as it works.** If it is stopped or lost, the findings it
+  had written stay, checked like any others. That is never a finished review.
 - **It cannot change your project through Git.** It works in its own clone without
   a remote, which is thrown away. If the verified work changes meanwhile, the
   review fails and says so. The clone is not a sandbox: an agent without one of its
@@ -109,13 +120,14 @@ model's reviews are is not known.
 | --- | --- |
 | `passed` | It finished and found nothing to act on |
 | `findings` | There is at least one finding above `informational` |
-| `inconclusive` | It ended, but without a usable or complete answer |
-| `failed` | It ended with an error, ran out of time or was stopped |
-| `unknown` | Nobody can tell how it ended, for example after a server restart |
+| `inconclusive` | It ended without a usable or complete answer, or was stopped or failed after it had written something, which is kept |
+| `failed` | It ended with an error, ran out of time or was stopped, and had written nothing |
+| `unknown` | Nobody can tell how it ended, for example after a server restart. Findings it had saved are kept |
 | `not_run` | It never started, for example because the budget was used up |
 
 Only `passed` counts as a review without findings. Reviews count towards
-`--budget`. Tokens and time are shown; the agents do not report their model or
+`--budget`. A review is also stopped when another model request as large as its last
+one would not fit. Tokens and time are shown; the agents do not report their model or
 price, so those are not.
 
 ## Project memory
@@ -212,6 +224,7 @@ When something goes wrong:
   It protects the result; it does not stop an agent from writing.
 - **A worktree is not a sandbox.** Agents have the limits of their own sandbox and
   `permission_policy`, no others. There is no limit on network, memory or CPU.
+  An agent that can run commands freely could even run `approve` or `accept` itself.
 - **Your test command and Git hooks run code that agents wrote,** with your
   permissions, before you have reviewed it. For stronger isolation, run
   everything in a virtual machine or container.
@@ -221,8 +234,17 @@ When something goes wrong:
 ## Limitations
 
 - Progress needs a running command. Close the terminal, and you must `resume`.
-- Agents that report tokens only at the end of a turn can go over the budget. An
-  agent that reports none pauses an objective that has a budget.
+- A budget can be passed by one or more model requests, because usage is known only
+  after a request started. Claude and Codex over ACP report their total at the end
+  of a turn. Until then it is estimated and shown as estimated.
+- An estimate is not a bill, and can be too high or too low. ACP usage updates name no
+  request, so the server tells requests apart by the order of updates and output.
+  Repeated updates are not counted twice, and one before any output is counted. Work of
+  an agent's own subagents, compaction, a request without visible output, or a
+  repetition after new output can still make it wrong. If the server itself crashes,
+  the estimate of a running agent is lost and shown as not reported.
+- An agent that says nothing while it works is only stopped by `--agent-timeout`, and
+  one that never reports a total pauses an objective that has a budget.
 - A changed test file is only reported by `show`, not refused.
 - Planning tends to give most tasks to the first agent. Use `--assign` to change
   that.

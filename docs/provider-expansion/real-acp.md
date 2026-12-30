@@ -355,8 +355,12 @@ that this is ready for production. Not tested with real agents:
 
 ## Limits
 
-- The agent reports tokens at the end of a turn. `--budget` therefore stops ACP runs
-  only between attempts, and a cancelled turn may report no usage.
+- The agent reports its total at the end of a turn, and a cancelled turn may report none.
+  Until then the server estimates it from the usage updates that Claude and Codex send
+  over ACP, so `--budget` can stop both during a run. An estimate can be too high or too
+  low, and is not a bill. In one small real run each with Claude (114,988 tokens) and
+  Codex (69,660) it matched the reported total. Stopping a run by an estimate was
+  tested only with fake agents.
 - ACP Codex does not get the Go build cache that the built-in adapter sets up, so
   `go test` inside its sandbox may fail or rebuild everything.
 - A retry with an ACP agent starts a new conversation. The agent gets the original task, the

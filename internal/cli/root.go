@@ -300,7 +300,7 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 			fmt.Fprintf(r.Out, "Error        %s\n", s.Error.Message)
 		}
 		if s.Usage != nil {
-			fmt.Fprintf(r.Out, "Tokens       %s\n", usageText(*s.Usage))
+			fmt.Fprintf(r.Out, "Tokens       %s\n", s.Usage.Text())
 		}
 		if s.Status.Terminal() {
 			fmt.Fprintln(r.Out, "\nThis session is terminal.")

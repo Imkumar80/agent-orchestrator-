@@ -614,3 +614,23 @@ func waitForChannel[T any](t *testing.T, ch <-chan T, name string) T {
 		return zero
 	}
 }
+
+func TestSessionDetailMarksEstimatedTokens(t *testing.T) {
+	m := detailModel(domain.SessionRunning, nil)
+	for _, c := range []struct {
+		usage     *domain.TokenUsage
+		want, not string
+	}{ // The same session as it is refreshed: nothing yet, an estimate, the total.
+		{nil, "not reported", "estimated"},
+		{&domain.TokenUsage{InputTokens: 9600, Estimated: true}, "estimated 9600 (not, or only partly, reported by the agent)", "new input"},
+		{&domain.TokenUsage{InputTokens: 4500, OutputTokens: 600}, "5100 (new input 4500, cached input 0, output 600)", "estimated"},
+	} {
+		session := m.detail.session
+		session.Usage = c.usage
+		updated, _ := m.Update(sessionDetailLoadedMsg{requestID: m.detail.activeLoad, session: session})
+		m = updated.(Model)
+		if view := m.renderSessionDetail(140); !strings.Contains(view, c.want) || strings.Contains(view, c.not) {
+			t.Errorf("want %q and not %q:\n%s", c.want, c.not, view)
+		}
+	}
+}
