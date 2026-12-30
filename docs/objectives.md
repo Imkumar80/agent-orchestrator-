@@ -13,6 +13,7 @@ agent-orchestrator objective start --description "Add rate limiting to the API a
 
 # 2. Read the plan, then run it, change it or drop it.
 agent-orchestrator objective approve OBJECTIVE_ID
+agent-orchestrator objective approve OBJECTIVE_ID --assign docs=claude   # or with another agent
 agent-orchestrator objective replan OBJECTIVE_ID --reason "Keep the config format"
 agent-orchestrator objective reject OBJECTIVE_ID
 

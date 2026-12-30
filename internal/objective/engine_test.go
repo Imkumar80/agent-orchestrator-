@@ -691,6 +691,21 @@ func TestPlannerGetsOneCorrection(t *testing.T) {
 	}
 }
 
+func TestAssignChangesOnlyWaitingTasksToAllowedAgents(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, `{"tasks":[{"id":"a","objective":"a","agent":"codex"}]}`, nil)
+	if f.o.Assign("a", "other") == nil || f.o.Assign("b", "claude") == nil || f.o.Tasks[0].Agent != "codex" {
+		t.Error("an impossible assignment was accepted")
+	}
+	if err := f.o.Assign("a", "claude"); err != nil || f.o.Tasks[0].Agent != "claude" {
+		t.Errorf("agent = %s, %v", f.o.Tasks[0].Agent, err)
+	}
+	f.o.Tasks[0].Status = TaskIntegrated
+	if f.o.Assign("a", "codex") == nil {
+		t.Error("a finished task was assigned")
+	}
+}
+
 func TestPlannerCanSayThatItIsImpossible(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, "", func(_ context.Context, _ string, attempt int, r Request) Result {

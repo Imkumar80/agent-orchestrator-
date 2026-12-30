@@ -947,6 +947,19 @@ func (e *Engine) Adopt(o *Objective, plan Plan) {
 	})
 }
 
+// Assign gives a task that has not started to another allowed agent.
+func (o *Objective) Assign(id string, agent domain.AgentProvider) error {
+	t := o.task(id)
+	if t == nil || t.Status != TaskPending {
+		return fmt.Errorf("task %q is not waiting to start", id)
+	}
+	if !slices.Contains(o.Agents, agent) {
+		return fmt.Errorf("agent %q was not allowed for this objective", agent)
+	}
+	t.Agent = agent
+	return nil
+}
+
 // Retry lets a failed or uncertain task start again, with its attempts reset, and
 // unblocks the tasks that waited for it.
 func (o *Objective) Retry(id string) error {

@@ -24,7 +24,8 @@ const objectiveUsage = `usage: agent-orchestrator objective <command>
 
   start --description TEXT [options] -- TEST_COMMAND [ARGS...]
                      Plan an objective and show the plan. Nothing else runs yet
-  approve ID         Approve the plan and run it
+  approve ID [--assign TASK=AGENT]
+                     Approve the plan and run it, optionally with other agents
   show ID [--json]   Show the plan, progress, token use and what needs you
   log ID             Show the history
   list               List objectives
@@ -77,7 +78,17 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 	var asJSON bool
 	var budget int64 = -1
 	var reason string
+	assign := map[string]string{}
 	switch command {
+	case "approve":
+		fs.Func("assign", "TASK=AGENT: let another allowed agent do a task (repeatable)", func(text string) error {
+			task, agent, ok := strings.Cut(text, "=")
+			if !ok {
+				return errors.New("use TASK=AGENT")
+			}
+			assign[task] = agent
+			return nil
+		})
 	case "show":
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
 	case "resume":
@@ -171,8 +182,15 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		if o.Status != objective.AwaitingApproval {
 			return fmt.Errorf("objective %s has no plan that waits for approval; it is %s", id, o.Status)
 		}
+		note := "approved the plan"
+		for task, agent := range assign {
+			if err := o.Assign(task, domain.AgentProvider(agent)); err != nil {
+				return err
+			}
+			note += fmt.Sprintf(", %s for %s", agent, task)
+		}
 		o.Status = objective.Running
-		if err := store.Save(ctx, o, human("approved the plan")); err != nil {
+		if err := store.Save(ctx, o, human(note)); err != nil {
 			return err
 		}
 	case "replan":
