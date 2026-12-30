@@ -138,7 +138,7 @@ agent-orchestrator objective show OBJECTIVE_ID
 agent-orchestrator objective accept OBJECTIVE_ID
 ```
 
-Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`. See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
+Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`, or add `--reviews 1` to have another agent look for such bugs first (tested only with fake agents so far). Each repository also has its own [memory](docs/objectives.md#project-memory). See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
 
 For both:
 

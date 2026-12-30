@@ -52,7 +52,21 @@ func TestObjectiveAgent(t *testing.T) {
 					os.Exit(5)
 				}
 			}
-			if found := plannedTask.FindStringSubmatch(prompt); found == nil {
+			if strings.Contains(prompt, "Independently inspect") {
+				for range 20 { // Events are live only, so repeat them until somebody listens.
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": fmt.Sprintf("native-%d", os.Getpid()), "update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "1", "title": "read left.txt", "kind": "read", "status": "completed"}}})
+					time.Sleep(25 * time.Millisecond)
+				}
+				answer := `{"complete":true}`
+				if _, err := os.Stat("fix-1.txt"); err != nil {
+					line, _ := os.ReadFile("left.txt")
+					answer = fmt.Sprintf(`{"complete":true,"findings":[{"kind":"defect","severity":"high","file":"left.txt","line":1,"quote":%q,"description":"left is \u001b[31mwrong","evidence":"see the line"}],
+						"remember":[{"kind":"procedural","content":"Keep left before right.","file":"left.txt","quote":%q,"reason":"order matters"}]}`, line, line)
+				}
+				save("code.txt", "changed by the reviewer")
+				save(".agent-orchestrator-review.json", answer)
+			} else if found := plannedTask.FindStringSubmatch(prompt); found == nil {
 				save(".agent-orchestrator-plan.json", `{"tasks":[
 					{"id":"left","objective":"write left","files":["left.txt"],"check":"final"},
 					{"id":"right","objective":"write right \u001b[31mred","files":["right.txt"],"check":"final"},

@@ -40,6 +40,8 @@ Ctrl+C stops the agents and keeps the work; `objective resume` continues it.
 | `--attempts N` | Attempts for each task (default 3) |
 | `--replans N` | How often an agent may cause a new plan by reporting that the plan is wrong (default 1) |
 | `--repairs N` | Repair tasks after a failed final test (default 1) |
+| `--reviews N` | Let an agent review the verified work, and again after fixes, at most this often (default 0: none) |
+| `--reviewer NAME` | The agent that reviews (default: the last of `--agents`) |
 | `--budget TOKENS` | Pause once this many tokens are used in total, planning included |
 | `--test-timeout D` | Limit for each test run (default `30m`) |
 | `--agent-timeout D` | Stop an agent that works on one task for this long, and use up one attempt (default `30m`) |
@@ -68,6 +70,90 @@ it is about code that does not exist. The objective then pauses with the reason.
 
 A plan is refused if it has a loop, an unknown dependency or agent, a path outside
 the repository, more than 12 tasks, or (from an agent) a command.
+
+## Review
+
+With `--reviews N`, an agent looks at the finished work after its tests passed.
+You can also ask for one at any time before `accept`:
+
+```powershell
+agent-orchestrator objective review OBJECTIVE_ID --agent claude
+agent-orchestrator objective findings OBJECTIVE_ID                 # all reviews
+agent-orchestrator objective findings OBJECTIVE_ID --finding F1    # one in full
+agent-orchestrator objective fix OBJECTIVE_ID                      # all open defects
+agent-orchestrator objective fix OBJECTIVE_ID --finding F2 --finding F3
+agent-orchestrator objective dismiss OBJECTIVE_ID --finding F4 --reason "intended"
+```
+
+**Reviews and fixes have only been tested with fake agents.** How good a real
+model's reviews are is not known.
+
+- **The reviewer starts fresh.** It gets the objective, the tasks with their
+  conditions, the change, the test output, earlier findings and the project's
+  memory. It does not get what the coding agents said about their work.
+- **It cannot change your project through Git.** It works in its own clone without
+  a remote, which is thrown away. If the verified work changes meanwhile, the
+  review fails and says so. The clone is not a sandbox: an agent without one of its
+  own can still write elsewhere on your computer.
+- **A finding is a `defect` only if** it gives evidence and quotes code that is in
+  the reviewed commit. Otherwise it is a `concern`, with a note. This shows that the
+  code exists, not that the finding is right.
+- **It decides nothing.** The work stays `verified`, and `accept` is always yours.
+  `accept` warns about open findings.
+- **`fix` is an ordinary task,** tested and integrated as usual. The findings then
+  become `addressed`, which means that the tests passed, not that the problem is
+  proven gone. A new review runs if `--reviews` allows it. After five rounds of
+  fixes, use `replan`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `passed` | It finished and found nothing to act on |
+| `findings` | There is at least one finding above `informational` |
+| `inconclusive` | It ended, but without a usable or complete answer |
+| `failed` | It ended with an error, ran out of time or was stopped |
+| `unknown` | Nobody can tell how it ended, for example after a server restart |
+| `not_run` | It never started, for example because the budget was used up |
+
+Only `passed` counts as a review without findings. Reviews count towards
+`--budget`. Tokens and time are shown; the agents do not report their model or
+price, so those are not.
+
+## Project memory
+
+Every repository has its own memory. Agents get it when they plan, work or review.
+
+```powershell
+agent-orchestrator objective memory list
+agent-orchestrator objective memory add --kind procedural --content "Never edit generated files"
+agent-orchestrator objective memory add --kind semantic --content "Sales lock the stock table" --file db.py
+agent-orchestrator objective memory show MEMORY_ID
+agent-orchestrator objective memory approve MEMORY_ID    # or reject, archive
+agent-orchestrator objective context OBJECTIVE_ID        # what each agent was given
+agent-orchestrator objective context OBJECTIVE_ID --of review.1
+```
+
+| Kind | What it is | Who gets it |
+| --- | --- | --- |
+| Episodic | Earlier objectives, failed attempts and review findings. Read from the history, so nobody can write it | Related tasks |
+| `semantic` | A fact about the project | Related tasks, or everyone with `--always` |
+| `procedural` | How work is done here | Everyone |
+| `prospective` | Something left to do | Related tasks |
+
+- **Agents can only propose,** at most three at a time. Each proposal must quote a
+  file or the objective word for word, or it is dropped. It is used only after you
+  approve it.
+- **Rules are never left out.** Together they may have 8,000 bytes; adding more is
+  refused. If they cannot be read, no agent starts.
+- **Related** means the same files or enough of the same words, at most 8 items and
+  6,000 bytes. The search does not understand meaning, so "cancel" does not find
+  "cancellation".
+- **Old knowledge is marked.** If a file that a memory or finding is about changed
+  since, the agent is told that it may be outdated. Give `--file` for this to work.
+- **To change a memory,** add a new one with `--replaces ID`. The old version stays
+  in the history.
+- A project is a Git repository in one place. Moving it starts an empty memory.
+- The server's own `memory` command is separate. Its global memories are offered
+  to tasks of every project, objectives included.
 
 ## What the states mean
 
@@ -100,6 +186,7 @@ A task is `pending`, `running`, `stopped`, `ready` (tested, not yet integrated),
 5. **Finish.** The full tests run on the final commit, unless they already passed
    on exactly that commit. If they fail, one repair task gets the output and the
    likely causes: tasks that were not tested alone.
+6. **Review,** if you asked for it. Then it waits for your decision.
 
 When something goes wrong:
 
@@ -111,6 +198,7 @@ When something goes wrong:
 | An agent reports that the plan is wrong | Running tasks finish, then a new plan waits for your approval |
 | The budget is reached | Agents are stopped and the objective pauses. `resume --budget N` goes on |
 | The coordinator stops or crashes | `resume` goes back to the same sessions. Finished agent work is not repeated |
+| A review fails, or you cancel it | The work stays verified, marked as not reviewed. `review` asks for a new one |
 | The server restarts, or a session ends for an unknown reason | The task is `uncertain`. It never restarts by itself; `resume --retry TASK` starts it in a new worktree |
 
 ## Security
@@ -138,8 +226,8 @@ When something goes wrong:
 - A changed test file is only reported by `show`, not refused.
 - Planning tends to give most tasks to the first agent. Use `--assign` to change
   that.
-- Memories have no repository scope, so results are not saved as memories: they
-  would be offered to tasks in unrelated projects.
+- `log --activity` shows the tools that agents used, but not all: the server's
+  events are live only, and at most 1,000 are kept for each attempt.
 - Objectives are not visible in the dashboard or the HTTP API.
 
 ## Results with real agents
@@ -176,8 +264,11 @@ What this showed:
 | Worktrees, tests, retries, `accept` | In `run`, for one task | Reused; the test runner is now shared |
 | Dependencies, scheduling, handoffs | Missing | `internal/objective` |
 | Integration of several results | Missing; `accept` merged one at a time, untested together | Tested merge queue |
+| Independent review | Missing | Optional, by any agent |
+| Memory of a project | Missing; the server's memories have no project scope | `objectives.db` |
 | Durable plan and history | Missing; sessions only | `objectives.db` |
 | Resuming a session after a server restart | Supported in the core, by no adapter | Unchanged. The task becomes `uncertain` |
 
-See [decision 0017](decisions/0017-coordinate-objectives-from-the-cli.md) for the
-reasons behind the design.
+See decisions [0017](decisions/0017-coordinate-objectives-from-the-cli.md) and
+[0018](decisions/0018-review-and-project-memory-in-objectives.md) for the reasons
+behind the design.

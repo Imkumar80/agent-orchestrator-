@@ -1,5 +1,7 @@
 # Provider-independent memory
 
+This is the server's memory, for all tasks. Objectives also have a [memory for each repository](objectives.md#project-memory).
+
 
 ## Architecture
 
