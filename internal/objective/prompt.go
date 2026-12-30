@@ -117,7 +117,7 @@ func (o *Objective) prompt(t *Task) string {
 	if len(t.Acceptance) > 0 {
 		fmt.Fprintf(&b, "\nIt is done when:\n- %s\n", strings.Join(t.Acceptance, "\n- "))
 	}
-	fmt.Fprintf(&b, "\nThe larger objective, for background only:\n%s\n", clip(o.Description, maxFailureBytes))
+	fmt.Fprintf(&b, "\nThe larger objective, for background only:\n%s\n", clip(o.Description, maxDiffBytes))
 	b.WriteString("\nRules:\n- Change files only in the current directory. Do not commit, switch branches or push.\n")
 	if len(t.Files) > 0 {
 		fmt.Fprintf(&b, "- Your task owns: %s. Change other files only if your task cannot work without it.\n", strings.Join(t.Files, ", "))
@@ -192,6 +192,7 @@ Rules:
 - After each task the orchestrator runs %s. Use "check": "final" only for a task after which this must still fail until a later task is done.
 - Do not add tasks that change no files, such as reviews or test runs.
 - Do not choose commands to run. Write no other file.
+- If the objective cannot be done as described, for example because code it relies on does not exist, do not plan around that. Write only {"impossible": "what is wrong"} to the file.
 `, planFile, strings.Join(names, ", "), maxTasks, quoted(o.Test))
 	if problem != "" {
 		fmt.Fprintf(&b, "\nYour last answer could not be used: %s\n", problem)

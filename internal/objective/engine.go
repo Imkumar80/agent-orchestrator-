@@ -2,6 +2,7 @@ package objective
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -897,6 +898,13 @@ func (e *Engine) plan(ctx context.Context) error {
 		data, err := takeAnswer(dir, planFile)
 		if err == nil && data == nil {
 			err = fmt.Errorf("the agent did not write %s", planFile)
+		}
+		var refusal struct{ Impossible string }
+		if err == nil && json.Unmarshal(data, &refusal) == nil && strings.TrimSpace(refusal.Impossible) != "" {
+			why := clip(redact.Error(refusal.Impossible), maxSummary)
+			e.change(nil, func() { a.close(why) })
+			_, _ = git(ctx, o.Repository, "worktree", "remove", "--force", dir)
+			return stop(Paused, string(o.Agents[0])+" says that it cannot be done as described: "+why+" (answer with replan --reason, or reject it)")
 		}
 		var plan Plan
 		if err == nil {

@@ -691,6 +691,30 @@ func TestPlannerGetsOneCorrection(t *testing.T) {
 	}
 }
 
+func TestPlannerCanSayThatItIsImpossible(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, "", func(_ context.Context, _ string, attempt int, r Request) Result {
+		if attempt == 1 {
+			write(t, r.Dir, planFile, `{"impossible": "there is no export function"}`)
+		} else {
+			write(t, r.Dir, planFile, `{"tasks":[{"id":"a","objective":"a"}]}`)
+		}
+		return Result{}
+	})
+	if err := f.engine.Plan(context.Background(), f.o); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(Paused)
+	if len(f.agents.requests) != 1 || !strings.Contains(f.o.Reason, "no export function") {
+		t.Errorf("%d requests, reason %q", len(f.agents.requests), f.o.Reason)
+	}
+	f.o.Revise = "write one"
+	if err := f.engine.Plan(context.Background(), f.o); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(AwaitingApproval)
+}
+
 func TestReportsWrittenByPowerShellAreRead(t *testing.T) {
 	text := `{"status":"blocked","reason":"naïve"}`
 	wide := "\xff\xfe"
