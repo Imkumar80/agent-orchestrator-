@@ -633,8 +633,8 @@ func TestOptionalExecutionWaiterPersistsTerminalState(t *testing.T) {
 	}{
 		{name: "normal completion", want: domain.SessionCompleted},
 		{name: "unattributed cancellation", result: context.Canceled, want: domain.SessionFailed, wantError: "provider_execution_failed"},
-		{name: "process failure", result: errors.New("exit code 9"), want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: "provider execution exited with an error; inspect the session events for details"},
-		{name: "provider failure reason", result: providerFailureReasonError{error: errors.New("exit code 9"), reason: "The model is not supported"}, want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: "provider execution exited with an error; inspect the session events for details: The model is not supported"},
+		{name: "process failure", result: errors.New("exit code 9"), want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: `provider "codex" failed`},
+		{name: "provider failure reason", result: providerFailureReasonError{error: errors.New("exit code 9"), reason: "The model is not supported"}, want: domain.SessionFailed, wantError: "provider_execution_failed", wantMessage: "provider \"codex\" failed: The model is not supported\nCause: Invalid agent configuration\nSuggested action: correct the model, mode or login method in the agent's configuration; 'agent-orchestrator doctor' lists what an ACP agent offers"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repository := &notifyingSessionRepository{memorySessionRepository: newMemorySessionRepository(), updates: make(chan domain.Session, 4)}
@@ -666,7 +666,7 @@ func TestOptionalExecutionWaiterPersistsTerminalState(t *testing.T) {
 						if test.wantError != "" && (updated.Error == nil || updated.Error.Code != test.wantError) {
 							t.Fatalf("failure info=%#v", updated.Error)
 						}
-						if test.name == "provider failure reason" && !strings.HasSuffix(updated.Error.Message, ": The model is not supported") {
+						if test.name == "provider failure reason" && !strings.Contains(updated.Error.Message, ": The model is not supported\n") {
 							t.Fatalf("failure message=%q", updated.Error.Message)
 						}
 						if test.wantMessage != "" && updated.Error.Message != test.wantMessage {

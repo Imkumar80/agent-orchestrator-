@@ -133,6 +133,10 @@ go run ./cmd/orchestrator serve
 go run ./cmd/orchestrator run --provider claude --description "Fix ..." -- go test ./...
 ```
 
+`setup` writes the same configuration if `claude-agent-acp` is on your `PATH`
+(`npm install -g`), with `mode` set to `default` and `permission_policy` to `allow_edits`.
+This has been tested only with a fake agent.
+
 **Always set `mode`.** The adapter started in `auto`, where Claude approves actions
 itself: with `permission_policy` set to `deny`, it ran a shell command without asking.
 In `default` it asked before edits and before commands that change something. It ran
@@ -379,7 +383,7 @@ that this is ready for production. Not tested with real agents:
 | `... permission request(s) ... were not granted` or `were refused by policy` | Use a mode that fits the task, or `allow_edits`. For Codex, see [`read-only` mode](#codex-in-read-only-mode) |
 | The model is not supported with your account | Set `model`; the bridge otherwise uses your Codex default |
 | `the agent does not offer the requested thinking level for this model` | Use a level that `doctor --probe` lists, or remove `thinking_level` |
-| Antigravity: `doctor` shows `auth=unknown` | Expected; its login cannot be checked. `run` still works, but the dashboard lets you select it only after `doctor --test-model antigravity --confirm-cost`, which uses tokens |
+| Antigravity: `doctor` shows `Authentication: UNKNOWN` and `NOT READY` | Expected; its login cannot be checked. `run` still works, but the dashboard lets you select it only after `doctor --test-model antigravity --confirm-cost`, which uses tokens |
 | `ACP executable_lookup_failed` | The `executable` path is wrong; correct it |
 | Antigravity does not start, or its session fails | Run `agy` in a terminal and sign in again |
 | Antigravity answers but changes nothing | Set `permission_policy` to `allow_edits`, and `instructions` as in the [example](../../configs/antigravity-acp.example.json) |

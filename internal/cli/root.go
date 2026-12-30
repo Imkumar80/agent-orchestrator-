@@ -29,6 +29,7 @@ type Runner struct {
 	runServer   func(context.Context) error
 	deployment  *config.Config
 	profilePath string
+	project     *config.Profile // What setup saved, if anything.
 }
 
 func (r Runner) Run(ctx context.Context, args []string) error {
@@ -75,6 +76,7 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 		if err == nil {
 			if profile != nil {
 				cfg.ProviderProfiles = profile.Providers
+				r.project = profile
 			}
 			r.deployment = &cfg
 		}
@@ -193,7 +195,7 @@ Commands:
   memory search                 Search memories
   memory archive <memory_id>    Archive a memory
   memory delete <memory_id>     Delete a memory explicitly
-  doctor [--probe=false]         Check server and provider readiness without a model request
+  doctor [-- TEST_COMMAND]      Check agents, project and test command without a model request
   doctor --test-model NAME --confirm-cost  Explicit real model test (possible charges)
   tui                           Open the interactive terminal dashboard
   version                       Show CLI version
@@ -379,20 +381,6 @@ func (r Runner) provider(ctx context.Context, c *client.Client, args []string) e
 		fmt.Fprintf(r.Out, "%-10s %s\n", readiness.Label(item.Name, item.Readiness), status)
 	}
 	return nil
-}
-
-func (r Runner) doctor(ctx context.Context, c *client.Client) error {
-	fmt.Fprintf(r.Out, "Server URL: %s\n", c.BaseURL())
-	response, err := c.Health(ctx)
-	if err != nil {
-		return fmt.Errorf("server health check failed: %w", err)
-	}
-	fmt.Fprintf(r.Out, "Health: %s\n", response.Status)
-	report, err := c.Diagnostics(ctx, false)
-	if err != nil {
-		return fmt.Errorf("server is alive, but operational diagnostics are unavailable: %w", err)
-	}
-	return r.printDiagnostics(report)
 }
 
 func (r Runner) memory(ctx context.Context, c *client.Client, args []string) error {

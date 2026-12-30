@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/failure"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
@@ -598,7 +600,7 @@ func (m *Manager) persistObservedOutcome(ctx context.Context, id domain.SessionI
 		failure = &domain.ErrorInfo{Code: "provider_execution_timeout", Message: "provider execution exceeded its time limit"}
 	} else if err != nil {
 		next = domain.SessionFailed
-		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: withReason("provider execution exited with an error; inspect the session events for details", err)}
+		failure = &domain.ErrorInfo{Code: "provider_execution_failed", Message: withReason(fmt.Sprintf("provider %q failed", current.Provider), err)}
 	}
 	_, err = m.lifecycle.transitionLocked(ctx, current, next, failure, func(updated *domain.Session) { updated.Usage = usage })
 	if err == nil {
@@ -620,14 +622,25 @@ func release(provider any, ref ports.SessionRef) {
 }
 
 func withReason(message string, err error) string {
+	text := ""
 	var reason ports.ProviderFailureReason
+	var startup *ports.ProviderStartupError
 	if errors.As(err, &reason) {
-		if value := boundedFailureReason(reason.ProviderFailureReason()); value != "" {
-			return message + ": " + value
+		text = reason.ProviderFailureReason()
+	} else if errors.As(err, &startup) {
+		text = startup.OSErrorSummary
+	}
+	if text = boundedFailureReason(text); text != "" {
+		message += ": " + text
+		if cause, action := failure.Explain(text); cause != "" {
+			message += "\nCause: " + cause + "\nSuggested action: " + action
 		}
 	}
 	return message
 }
+
+// urlLogin is the user name and password in an address such as a proxy's.
+var urlLogin = regexp.MustCompile(`://[^/\s]+@`)
 
 func boundedFailureReason(reason string) string {
 	reason = strings.ToValidUTF8(reason, "�")
@@ -641,6 +654,7 @@ func boundedFailureReason(reason string) string {
 		return r
 	}, reason)
 	reason = redact.Error(reason)
+	reason = urlLogin.ReplaceAllString(reason, "://[redacted]@")
 	reason = strings.TrimSpace(reason)
 	runes := []rune(reason)
 	if len(runes) > 500 {

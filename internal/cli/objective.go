@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,7 @@ import (
 
 const objectiveUsage = `usage: agent-orchestrator objective <command>
 
-  start --description TEXT [options] -- TEST_COMMAND [ARGS...]
+  start --description TEXT [options] [-- TEST_COMMAND [ARGS...]]
                      Plan an objective and show the plan. Nothing else runs yet
   approve ID [--assign TASK=AGENT]
                      Approve the plan and run it, optionally with other agents
@@ -51,9 +52,10 @@ const objectiveUsage = `usage: agent-orchestrator objective <command>
   accept ID          Merge the verified result into the current branch
   reject ID          Delete its worktrees and branches
 
+Without TEST_COMMAND, the one that setup saved for this repository is used.
 TEST_COMMAND runs the agents' code with your own permissions, outside any sandbox.`
 
-const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--reviews N] [--reviewer NAME] [--test-timeout DURATION] [--agent-timeout DURATION] -- TEST_COMMAND [ARGS...]"
+const objectiveStartUsage = "usage: agent-orchestrator objective start --description TEXT [--agents NAME,NAME] [--plan FILE] [--yes] [--repo DIR] [--parallel N] [--attempts N] [--budget TOKENS] [--replans N] [--repairs N] [--reviews N] [--reviewer NAME] [--test-timeout DURATION] [--agent-timeout DURATION] [-- TEST_COMMAND [ARGS...]]"
 
 func objectiveFolder() (string, error) {
 	cache, err := os.UserCacheDir()
@@ -222,6 +224,12 @@ func (r Runner) objective(ctx context.Context, c *client.Client, args []string) 
 		return r.objectiveAccept(ctx, store, o, human("accepted"))
 	}
 
+	// The program may have been removed since the objective was created.
+	if command == "approve" || command == "resume" || command == "replan" || command == "fix" {
+		if err := checkTestCommand(ctx, o.Repository, "", o.Test); err != nil {
+			return notStarted("Objective execution", err)
+		}
+	}
 	if command == "review" || command == "fix" || command == "dismiss" {
 		if agent != "" {
 			name, err := domain.ParseAgentProvider(agent)
@@ -326,7 +334,8 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 		}
 		return err
 	}
-	if strings.TrimSpace(*description) == "" || fs.NArg() == 0 {
+	test := fs.Args()
+	if strings.TrimSpace(*description) == "" || len(test) == 0 && (r.project == nil || len(r.project.TestCommand) == 0) {
 		return errors.New(objectiveStartUsage)
 	}
 	if options.Parallel < 1 || options.Attempts < 1 || options.Replans < 0 || options.Repairs < 0 || options.Reviews < 0 || options.Budget < 0 || *testTimeout < 0 || *agentTimeout < 0 {
@@ -382,6 +391,23 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 			return err
 		}
 	}
+	if len(test) == 0 {
+		if test = r.projectTest(root); test == nil {
+			return fmt.Errorf("setup saved a test command only for %s; name one for this repository after --", r.project.Workspace)
+		}
+	}
+	if err := checkTestCommand(ctx, root, base, test); err != nil {
+		return notStarted("Objective execution", err)
+	}
+	for _, t := range plan.Tasks {
+		if len(t.Verify) == 0 {
+			continue
+		}
+		// Another task may create a script that it names, so paths are not checked.
+		if err := checkTestCommand(ctx, root, "", t.Verify); err != nil {
+			return notStarted("Objective execution", fmt.Errorf("task %s: %w", t.ID, err))
+		}
+	}
 	id, err := objective.NewID()
 	if err != nil {
 		return err
@@ -397,7 +423,7 @@ func (r Runner) objectiveStart(ctx context.Context, c *client.Client, store *obj
 	defer lock.Close()
 	o := &objective.Objective{
 		ID: id, Description: *description, Repository: root, Base: base, Head: base, Worktrees: worktrees, Agents: names, Reviewer: reviews, Project: objective.Project(ctx, root),
-		Test: fs.Args(), TestTimeout: *testTimeout, AgentTimeout: *agentTimeout, Options: options, Status: objective.Planning, CreatedAt: time.Now().UTC(),
+		Test: test, TestTimeout: *testTimeout, AgentTimeout: *agentTimeout, Options: options, Status: objective.Planning, CreatedAt: time.Now().UTC(),
 	}
 	created := objective.Event{Time: o.CreatedAt, Kind: objective.KindHuman, Message: "created the objective"}
 	if err := store.Save(ctx, o, created); err != nil {
@@ -462,6 +488,29 @@ func (r Runner) runObjective(ctx context.Context, c *client.Client, store *objec
 	return r.objectiveResult(o)
 }
 
+// printFailures names the agent and session behind each failure.
+func (r Runner) printFailures(o *objective.Objective) {
+	show := func(name string, attempts []objective.Attempt, reason string) {
+		if len(attempts) == 0 {
+			return
+		}
+		last := attempts[len(attempts)-1]
+		session := ""
+		if last.SessionID != "" {
+			session = ", session " + string(last.SessionID)
+		}
+		fmt.Fprintf(r.Out, "\nFailed: %s\nProvider: %s%s\n%s\n", name, last.Agent, session, safe(cmp.Or(reason, last.Reason)))
+	}
+	if len(o.Tasks) == 0 {
+		show("planning", o.Planning, "")
+	}
+	for _, t := range o.Tasks {
+		if t.Status == objective.TaskFailed {
+			show("task "+t.ID, t.Attempts, t.Error)
+		}
+	}
+}
+
 // objectiveResult shows what a person has to do next. A failed or stopped
 // objective is an error, so scripts notice it.
 func (r Runner) objectiveResult(o *objective.Objective) error {
@@ -496,6 +545,7 @@ func (r Runner) objectiveResult(o *objective.Objective) error {
 		fmt.Fprintf(r.Out, "\nResult    VERIFIED, not merged\nTokens    %s\n%sTo review: git diff %.12s %s\nTo keep:   agent-orchestrator objective accept %s\nTo change: agent-orchestrator objective replan %s --reason \"...\"\nTo drop:   agent-orchestrator objective reject %s\n", tokensText(o), reviewed, o.Base, o.Branch(), o.ID, o.ID, o.ID)
 		return nil
 	default:
+		r.printFailures(o)
 		fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nDetails:   agent-orchestrator objective show %s\n", strings.ToUpper(string(o.Status)), tokensText(o), o.ID)
 		return fmt.Errorf("objective %s is %s: %s", o.ID, o.Status, safe(o.Reason))
 	}

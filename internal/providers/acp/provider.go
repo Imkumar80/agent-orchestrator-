@@ -131,7 +131,8 @@ type execution struct {
 	stderrBytes         atomic.Int64
 	refused             atomic.Int64 // Permission requests that were not granted.
 	directory           string       // The task's working directory.
-	stderrTail          []byte
+	stderrTail          []byte       // Only a known cause in it is shown, unless CaptureStderr is set.
+	stderrCut           bool         // The tail starts in the middle of the output.
 	stderrDone          chan struct{}
 	readerResults       chan process.ReaderResult
 	updatesDone         chan struct{}
@@ -197,7 +198,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 			if errors.Is(err, protocol.ErrModelUnavailable) {
 				category = "model_unavailable"
 			}
-			err = &ports.ProviderStartupError{Stage: "acp_start", Category: category, ProcessCreated: created, Cause: &reasonedError{failure("startup_failed", errors.Join(err, r.failure(), r.cleanupError())), failureReason(errors.Join(err, r.failure()), "")}}
+			err = &ports.ProviderStartupError{Stage: "acp_start", Category: category, ProcessCreated: created, Cause: &reasonedError{failure("startup_failed", errors.Join(err, r.failure(), r.cleanupError())), r.withDiagnostic(failureReason(errors.Join(err, r.failure()), ""))}}
 		}
 	}()
 	environment, _ := providers.AgentEnvironment(p.config.LoginProvider, p.config.PassEnvironment)
@@ -234,13 +235,15 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 		for {
 			n, e := r.proc.Stderr().Read(buffer)
 			r.stderrBytes.Add(int64(n))
-			if p.config.CaptureStderr && n > 0 {
+			if n > 0 {
 				r.mu.Lock()
 				if n >= 8192 {
+					r.stderrCut = r.stderrCut || n > 8192 || len(r.stderrTail) > 0
 					r.stderrTail = append(r.stderrTail[:0], buffer[n-8192:n]...)
 				} else {
 					r.stderrTail = append(r.stderrTail, buffer[:n]...)
 					if len(r.stderrTail) > 8192 {
+						r.stderrCut = true
 						r.stderrTail = append([]byte(nil), r.stderrTail[len(r.stderrTail)-8192:]...)
 					}
 				}
@@ -381,7 +384,9 @@ func (p *Provider) Inspect(ref ports.SessionRef) (Snapshot, error) {
 	defer r.mu.Unlock()
 	info := Snapshot{Ref: r.ref, Stage: r.stage, ProtocolVersion: r.initialization.ProtocolVersion, StopReason: r.stopReason, Root: r.root, RootObserved: r.rootObserved, Cleanup: r.cleanup, CleanupError: r.cleanupErr, CancelError: r.cancelErr, StderrBytes: r.stderrBytes.Load()}
 	info.TerminationFallback = r.terminationFallback
-	info.StderrTail = append([]byte(nil), r.stderrTail...)
+	if p.config.CaptureStderr {
+		info.StderrTail = append([]byte(nil), r.stderrTail...)
+	}
 	raw, _ := json.Marshal(r.initialization.AgentCapabilities)
 	_ = json.Unmarshal(raw, &info.AgentCapabilities)
 	for _, method := range r.initialization.AuthMethods {

@@ -41,7 +41,7 @@ type Provider struct {
 	Model          Fact                 `json:"model"`
 	ACP            *ACPAgent            `json:"acp,omitempty"` // What a probe learned.
 	CanSubmit      bool                 `json:"can_submit"`
-	Ready          bool                 `json:"ready"`
+	Ready          bool                 `json:"ready"` // Prerequisites are met. Model says whether a real task proved it.
 	CheckedAt      time.Time            `json:"checked_at"`
 }
 
@@ -198,7 +198,7 @@ func (s *Service) Report(ctx context.Context, probe bool) Report {
 			if v.Configuration.State == "configured" && v.Model.State == "verified" && v.Authentication.State == "unknown" && v.Session.State == "initialized" {
 				v.CanSubmit = true
 			}
-			v.Ready = v.CanSubmit && v.Model.State == "verified"
+			v.Ready = v.CanSubmit
 			s.cached[name] = v
 			s.mu.Unlock()
 		}

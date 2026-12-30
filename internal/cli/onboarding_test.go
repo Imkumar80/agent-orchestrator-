@@ -49,9 +49,10 @@ func TestStartReusesOnlyMatchingDaemonWithoutTakingOwnership(t *testing.T) {
 }
 
 func TestSetupConfirmationAndResumption(t *testing.T) {
+	newComputer(t, "codex")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profile.json")
-	input := strings.Join([]string{dir, "127.0.0.1:8234", filepath.Join(dir, "db.sqlite"), "skip", "no", ""}, "\n")
+	input := strings.Join([]string{dir, "127.0.0.1:8234", filepath.Join(dir, "db.sqlite"), "none", "codex", "", "", "", "", "skip", "no", ""}, "\n")
 	var out strings.Builder
 	r := Runner{In: strings.NewReader(input), Out: &out, Err: io.Discard, LookupEnv: emptyEnv}
 	if err := r.Run(context.Background(), []string{"--config", path, "setup"}); err != nil {
@@ -73,7 +74,7 @@ func TestSetupConfirmationAndResumption(t *testing.T) {
 		t.Fatal("SQLite not initialized", err)
 	}
 	out.Reset()
-	r.In = strings.NewReader("\n\n\nskip\nno\n")
+	r.In = strings.NewReader("\n\n\n\nskip\nno\n")
 	if err = r.Run(context.Background(), []string{"--config", path, "setup"}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,15 +84,16 @@ func TestSetupConfirmationAndResumption(t *testing.T) {
 }
 
 func TestSetupRetainsUnavailableProviderAsDisabledDraft(t *testing.T) {
+	newComputer(t, "claude-agent-acp")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profile.json")
-	input := strings.Join([]string{dir, "127.0.0.1:8235", filepath.Join(dir, "db.sqlite"), "codex", "builtin", filepath.Join(dir, "not-installed"), "", "no", "skip", "yes", ""}, "\n")
+	input := strings.Join([]string{dir, "127.0.0.1:8235", filepath.Join(dir, "db.sqlite"), "none", "codex", "builtin", filepath.Join(dir, "not-installed")}, "\n") + strings.Repeat("\n", 20)
 	r := Runner{In: strings.NewReader(input), Out: io.Discard, Err: io.Discard, LookupEnv: emptyEnv}
 	if err := r.Run(context.Background(), []string{"--config", path, "setup"}); err != nil {
 		t.Fatal(err)
 	}
 	p, err := config.ReadProfile(path)
-	if err != nil || len(p.Providers) != 1 || p.Providers[0].Enabled {
+	if err != nil || len(p.Providers) != 2 || p.Providers[0].Enabled || !p.Providers[1].Enabled {
 		t.Fatal("unavailable provider was enabled", p, err)
 	}
 }
@@ -203,12 +205,13 @@ func TestRunAndAcceptOutsideARepositorySayWhereToRun(t *testing.T) {
 }
 
 func TestSetupSavesWhereOtherCommandsRead(t *testing.T) {
+	newComputer(t, "codex")
 	home, workspace := t.TempDir(), t.TempDir()
 	env := map[string]string{"HOME": home, "APPDATA": home}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 	setup := func(address string, args ...string) {
 		t.Helper()
-		input := workspace + "\n" + address + "\n\nskip\nyes\n"
+		input := workspace + "\n" + address + strings.Repeat("\n", 20)
 		r := Runner{In: strings.NewReader(input), Out: io.Discard, Err: io.Discard, LookupEnv: lookup}
 		if err := r.Run(context.Background(), append(args, "setup")); err != nil {
 			t.Fatal(err)

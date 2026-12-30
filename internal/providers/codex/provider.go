@@ -3,6 +3,7 @@ package codex
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,9 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	"github.com/Imkumar80/agent-orchestrator-/internal/failure"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
@@ -100,6 +101,7 @@ type processRun struct {
 	hasRootExit        bool
 	resultErr          error
 	failureReason      string
+	diagnostic         string // The last known cause on stderr.
 	turnStarted        bool
 	turnCompleted      bool
 	turnFailed         bool
@@ -422,7 +424,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 			code := run.rootExit.ExitCode
 			exitCode = &code
 		}
-		initialEventStatus := run.initialEventStatus
+		initialEventStatus, diagnostic := run.initialEventStatus, cmp.Or(run.failureReason, run.diagnostic)
 		run.mu.Unlock()
 		if resultErr == nil && exitCode != nil && *exitCode != 0 {
 			resultErr = &ProcessError{ExitCode: *exitCode, Cause: fmt.Errorf("Codex exited with status %d before startup", *exitCode)}
@@ -434,6 +436,9 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		category := "process_exited_before_thread_started"
 		if initialEventStatus == "malformed_json" || initialEventStatus == "thread_started_missing_id" {
 			category = "invalid_initial_event"
+			if diagnostic == "" {
+				resultErr = executionFailure{error: resultErr, reason: "Codex sent unreadable output instead of starting a thread"}
+			}
 		} else if (initialEventStatus == "" || initialEventStatus == "missing") && exitCode != nil && *exitCode == 0 {
 			category = "missing_initial_event"
 		}
@@ -446,8 +451,11 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ports
 		run.requestCancellation()
 		cleanupErr := waitForRun(context.Background(), run)
 		p.removeRun(request.SessionID, run)
+		run.mu.Lock()
+		reason := cmp.Or(run.failureReason, run.diagnostic, fmt.Sprintf("Codex timed out: it did not start a thread within %s", p.config.StartupTimeout))
+		run.mu.Unlock()
 		cause := errors.Join(
-			fmt.Errorf("Codex session startup timed out after %s", p.config.StartupTimeout),
+			executionFailure{error: fmt.Errorf("Codex session startup timed out after %s", p.config.StartupTimeout), reason: reason},
 			wrapCleanupError("clean up Codex process after startup timeout", cleanupErr),
 		)
 		return ports.SessionRef{}, startupDiagnostic("await_thread_started", "startup_timeout", true, threadStarted, rootExitCode(run), "", cause)
@@ -514,6 +522,10 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 			observeTurn(run, line)
 			observeFailureReason(run, line)
 			observeUsage(run, line)
+		} else if reason := failure.Diagnostic(string(line)); reason != "" {
+			run.mu.Lock()
+			run.diagnostic = failureText(reason)
+			run.mu.Unlock()
 		}
 		if stream == "stdout" && json.Valid(line) {
 			value = json.RawMessage(redact.JSON(line))
@@ -713,8 +725,11 @@ func (p *Provider) finish(run *processRun) {
 			outcomeErr = errors.Join(&ProcessError{ExitCode: rootResult.ExitCode, Cause: rootResult.Err}, executionErr)
 		}
 		run.mu.Lock()
-		failureReason := run.failureReason
+		failureReason := cmp.Or(run.failureReason, run.diagnostic)
 		run.mu.Unlock()
+		if failureReason == "" && !rootResult.Succeeded && rootResult.HasExitCode {
+			failureReason = fmt.Sprintf("Codex ended with exit code %d", rootResult.ExitCode)
+		}
 		if failureReason == "" && turnIncomplete {
 			failureReason = "Codex exited without completing its turn"
 		}
@@ -764,17 +779,17 @@ func observeFailureReason(run *processRun, line []byte) {
 	case "turn.failed":
 		reason = event.Error.Message
 	}
-	if !utf8.ValidString(reason) {
-		reason = strings.ToValidUTF8(reason, "�")
-	}
-	// Hide keys first: the cut could leave a part that nobody recognises.
-	reason = truncateUTF8(strings.TrimSpace(redact.Error(reason)), 500)
-	if reason == "" {
+	if reason = failureText(reason); reason == "" {
 		return
 	}
 	run.mu.Lock()
 	run.failureReason = reason
 	run.mu.Unlock()
+}
+
+func failureText(reason string) string {
+	// Hide keys first: the cut could leave a part that nobody recognises.
+	return truncateUTF8(strings.TrimSpace(redact.Error(strings.ToValidUTF8(reason, "�"))), 500)
 }
 
 func truncateUTF8(value string, max int) string {

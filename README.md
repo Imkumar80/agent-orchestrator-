@@ -66,8 +66,8 @@ Setup, versions and results are in [Using a real ACP agent](docs/provider-expans
 ### Developer experience
 
 - A CLI, and a terminal dashboard for tasks, live sessions, providers and diagnostics ([guide](docs/interactive-tui.md)).
-- `setup`, a guided wizard. It installs no agents and stores no credentials.
-- `doctor`, which checks the server, database, workspace and each provider.
+- `setup`, a guided wizard that finds installed Codex and Claude. It installs no agents and stores no credentials.
+- `doctor`, which checks the server, project, test command and each agent, without calling a model.
 - Read-only inspection of workspace files in the dashboard.
 
 ### Memory
@@ -196,11 +196,13 @@ go build -o agent-orchestrator ./cmd/orchestrator
 ./agent-orchestrator start
 ```
 
-`setup` asks for a workspace, address, database and providers. The workspace must contain the repositories that you want to work in; its default is the current folder. At `Provider`, type `codex`: pressing Enter skips it, and the server does not start without an agent. Type `yes` at the end to save. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
+Run `setup` in the repository that you want changed, or enter its path as the workspace. It looks for installed agents and offers one that is signed in, so pressing Enter accepts working defaults. It saves nothing unless at least one agent is enabled, and keeps your settings when you run it again. It can also save the repository's test command; it divides the text at spaces and does not accept quotes. For an argument with spaces, write `test_command` as a list in the configuration file, or name the command after `--`. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
 
 To run only the server, use `./agent-orchestrator serve`, then open the dashboard from another terminal with `./agent-orchestrator tui`. This also works without `setup`, using defaults and [environment variables](#configuration).
 
-To use Claude, Antigravity or Codex over ACP, follow [Using a real ACP agent](docs/provider-expansion/real-acp.md).
+**Claude** also needs its bridge: `npm install -g @agentclientprotocol/claude-agent-acp`. Choose `claude` in `setup`. By default it may edit files inside the task's folder, but shell commands that need approval are refused. This is consent, not a sandbox.
+
+To use Antigravity or Codex over ACP, follow [Using a real ACP agent](docs/provider-expansion/real-acp.md).
 
 ### Check the setup
 
@@ -209,7 +211,7 @@ To use Claude, Antigravity or Codex over ACP, follow [Using a real ACP agent](do
 ./agent-orchestrator provider list
 ```
 
-`doctor` calls no model. It exits with an error until a workspace is set and a model test has passed for every enabled provider, so `model=unverified` is normal and does not stop you from running tasks. The optional test, `doctor --test-model codex --confirm-cost`, **uses tokens**.
+`doctor` calls no model. It ends with `READY`, or with `NOT READY`, an error exit code and what to fix. Add `-- go test ./...` to check a test command without running it. `READY` means that the prerequisites are met, not that the provider or model is available. To test that too, `doctor --test-model codex --confirm-cost` runs one real task and **uses tokens**.
 
 ### Run a task and test the result
 
@@ -219,7 +221,7 @@ With the server running, open a terminal in the Git repository that you want cha
 agent-orchestrator run --description "Fix the login bug" -- go test ./...
 ```
 
-Everything after `--` is your test command. `run` prints the diff, `PASSED` or `NOT PASSED`, and the tokens used. Your own checkout is not changed. Commit your work first, because the agent starts from the last commit.
+Everything after `--` is your test command. Leave it out to use the one that `setup` saved for this repository. A command that cannot start, such as `gotest ./...`, is refused before any agent starts. `run` prints the diff, `PASSED` or `NOT PASSED`, and the tokens used. Your own checkout is not changed. Commit your work first, because the agent starts from the last commit.
 
 Read the diff, then merge it with the task ID that `run` printed:
 
@@ -496,10 +498,16 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
 
 | Problem | What to do |
 | --- | --- |
-| `doctor` cannot connect | Start the server. If you changed its address, set `ORCHESTRATOR_SERVER_URL` to match |
-| `no agent is enabled` | Run `setup` again and type `codex` at `Provider` |
+| `doctor` cannot connect | Correct what it reports about your agents, then start the server. If you changed its address, set `ORCHESTRATOR_SERVER_URL` to match |
+| `no agent is enabled` | Install an agent and sign in, then run `setup` again |
+| `verification command error` | Correct the command after `--`. Nothing was started. A script must be committed, because tests run in a new worktree |
+| `Authentication failed (401 Unauthorized)` | Sign in with the agent's own program (`codex login`, or `claude-agent-acp --cli auth login`), then run `doctor` |
+| `Access refused (403 Forbidden)` | Check that your account may use this agent and model |
+| `Rate or usage limit reached (429)` | Wait for the limit to reset, or use another agent or model |
+| `The agent's provider is unavailable` | Check your network and the provider's status page |
+| `The agent's program stopped unexpectedly` | Start the agent's own program once, then run `doctor` |
 | The port is already in use | Run `setup` again and choose another port |
-| Codex is unavailable, or a task does not start or fails with `401` | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
+| Codex is unavailable, or a task does not start | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
 | Codex says that the model is not supported | Pass a model that your account can use, with `--model` or `CODEX_MODEL` |
 | An ACP agent fails or changes nothing | See [ACP troubleshooting](docs/provider-expansion/real-acp.md#troubleshooting) |
 | Events are missing | They are not replayed. Use `session get` for the saved state |

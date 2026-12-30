@@ -514,7 +514,7 @@ func (m Model) renderSessions(width int) string {
 			rows = append(rows, "  "+row)
 		}
 		if session.Error != nil {
-			rows = append(rows, m.theme.warning.Render("    Error "+session.Error.Code+": "+session.Error.Message))
+			rows = append(rows, m.theme.warning.Render("    Error "+session.Error.Code+": "+strings.ReplaceAll(session.Error.Message, "\n", " · ")))
 		}
 	}
 	rows = append(rows, "", "↑/↓: select   Enter: details   r: refresh   Esc: dashboard")

@@ -84,7 +84,7 @@ saved-but-incomplete setup that can be repaired/resumed. No migration was added.
 | Session initialized | ACP v1 initialize and session/new succeeded, with owned cleanup |
 | Model unverified | No successful explicitly approved model test recorded |
 | Model verified | An explicitly approved readiness task completed through the normal coordinator/manager/provider path in this daemon |
-| Ready | Model evidence and operational provider checks are established; system readiness also requires every enabled provider plus workspace/database checks |
+| Ready | Program, configuration, login and session start are established. A model test is not needed and is shown separately. System readiness also requires every enabled provider plus workspace/database checks; `doctor` adds Git and the test command |
 
 Codex probes use the same npm-shim/native executable resolution as execution,
 then `login status` with both bounded stdout and stderr capture. Exit zero alone
@@ -97,14 +97,16 @@ alone never implies authentication or model availability.
 
 Ordinary `doctor` checks HTTP health and runs non-model provider checks. Use
 `doctor --probe=false` for cached facts. It exits nonzero if full system readiness
-is not established. Startup still opens the TUI to make failures actionable.
+is not established. If the server cannot be reached, it checks the configured
+agents and project itself, because a missing agent program keeps the server from
+starting. Startup still opens the TUI to make failures actionable.
 
 An authenticated/initialized provider can accept a normal task explicitly submitted
 by the user even while model readiness is displayed as unverified. Unknown or
 failed authentication blocks TUI selection unless successful explicit execution
 evidence established operational access. A later failed authentication check can
-invalidate submission/readiness. The dashboard counts verified readiness, not
-merely registered providers.
+invalidate submission/readiness. The dashboard counts ready providers, not
+merely registered ones.
 
 ```powershell
 # Optional: submits a real task and may incur account usage charges.

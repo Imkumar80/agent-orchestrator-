@@ -28,6 +28,8 @@ type Profile struct {
 	Address   string            `json:"address"`
 	Database  string            `json:"database"`
 	Providers []ProviderProfile `json:"providers"`
+	// TestCommand is used in the workspace's repository when a command names none.
+	TestCommand []string `json:"test_command,omitempty"`
 }
 type ProviderProfile struct {
 	Name       domain.AgentProvider `json:"name"`
@@ -197,7 +199,7 @@ func profileLookup(system string, lookup func(string) (string, bool)) (func(stri
 		return lookup, nil, nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read setup profile: %w", err)
+		return nil, nil, fmt.Errorf("read setup profile %s: %w; correct the file, or choose another one with --config PATH", path, err)
 	}
 	values := map[string]string{EnvHTTPAddress: p.Address, EnvDatabasePath: p.Database, EnvWorkspace: p.Workspace}
 	names := []string{}
