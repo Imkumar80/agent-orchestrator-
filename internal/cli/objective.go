@@ -556,7 +556,7 @@ func (r Runner) cancelIdle(ctx context.Context, c *client.Client, store *objecti
 	}
 	if o.OnlyReviewLeft() {
 		o.SkipReview("you cancelled it")
-		fmt.Fprintf(r.Out, "Cancelled the review of %s. The work itself is verified and waits for your decision.\n", o.ID)
+		fmt.Fprintf(r.Out, "Cancelled the review or fix of %s. The work itself is verified and waits for your decision.\n", o.ID)
 		return errors.Join(store.Save(ctx, o, decision), store.ClearCancel(ctx, o.ID))
 	}
 	o.Status, o.Reason = objective.Cancelled, "you cancelled it; its work is kept until you reject it"

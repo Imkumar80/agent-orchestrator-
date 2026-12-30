@@ -138,17 +138,35 @@ func (o *Objective) openReview() *Review {
 	return nil
 }
 
-// OnlyReviewLeft reports whether the work is verified and only a review is
-// unfinished.
+// OnlyReviewLeft reports whether the work is verified and nothing is unfinished
+// except a review or fixes of what it found.
 func (o *Objective) OnlyReviewLeft() bool {
-	return o.VerifiedCommit != "" && o.VerifiedCommit == o.Head && o.Revise == "" && (o.ReviewAsked || o.openReview() != nil) &&
-		!slices.ContainsFunc(o.Tasks, (*Task).unfinished)
+	if o.VerifiedCommit == "" || o.VerifiedCommit != o.Head || o.Revise != "" {
+		return false
+	}
+	left := o.ReviewAsked || o.openReview() != nil
+	for _, t := range o.Tasks {
+		if t.unfinished() {
+			if len(t.Fixes) == 0 {
+				return false
+			}
+			left = true
+		}
+	}
+	return left
 }
 
-// SkipReview gives up the unfinished review. The verified work can be accepted.
+// SkipReview gives up the unfinished review or fix. The verified work can be
+// accepted as it was.
 func (o *Objective) SkipReview(reason string) {
 	if r := o.openReview(); r != nil {
 		r.close(ReviewFailed, reason)
+	}
+	for _, t := range o.Tasks {
+		if t.unfinished() {
+			t.Status, t.Error = TaskFailed, reason
+			o.settle(t, FindingOpen, t.ID+" did not fix it: "+reason)
+		}
 	}
 	o.ReviewAsked = false
 	o.Status, o.Reason = Verified, ""

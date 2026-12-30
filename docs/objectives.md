@@ -198,7 +198,7 @@ When something goes wrong:
 | An agent reports that the plan is wrong | Running tasks finish, then a new plan waits for your approval |
 | The budget is reached | Agents are stopped and the objective pauses. `resume --budget N` goes on |
 | The coordinator stops or crashes | `resume` goes back to the same sessions. Finished agent work is not repeated |
-| A review fails, or you cancel it | The work stays verified, marked as not reviewed. `review` asks for a new one |
+| A review or a fix fails, or you cancel it | The work stays verified as it was. `review` and `fix` start a new one |
 | The server restarts, or a session ends for an unknown reason | The task is `uncertain`. It never restarts by itself; `resume --retry TASK` starts it in a new worktree |
 
 ## Security

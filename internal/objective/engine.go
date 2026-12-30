@@ -769,6 +769,9 @@ func (e *Engine) conclude(ctx context.Context) (bool, error) {
 	}
 	uncertain := names(TaskUncertain)
 	switch {
+	case context.Cause(ctx) == errCancelled && o.OnlyReviewLeft():
+		e.change(say("", "VERIFIED as before; the fix was cancelled"), func() { o.SkipReview("you cancelled it") })
+		return false, e.Store.ClearCancel(ctx, o.ID)
 	case context.Cause(ctx) == errCancelled:
 		pause(Cancelled, "you cancelled it; its work is kept until you reject it")
 	case ctx.Err() != nil:

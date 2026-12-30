@@ -275,6 +275,29 @@ func TestFixThatFailsLeavesTheVerifiedWork(t *testing.T) {
 	}
 }
 
+func TestCancelledFixLeavesTheVerifiedWork(t *testing.T) {
+	t.Parallel()
+	f := reviewed(t, 1, defect)
+	f.run(Verified)
+	head := f.o.Head
+	f.agents.act = func(ctx context.Context, _ string, _ int, r Request) Result {
+		write(t, r.Dir, "api/x", "half a fix")
+		_ = f.store.RequestCancel(context.Background(), f.o.ID)
+		<-ctx.Done()
+		return Result{Outcome: "interrupted", Stopped: true}
+	}
+	if _, err := f.o.Fix(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.run(Verified)
+	if f.o.Head != head || f.o.VerifiedCommit != head || f.o.Finding("F1").Status != FindingOpen {
+		t.Errorf("head %s, finding %+v", f.o.Head, f.o.Finding("F1"))
+	}
+	if _, err := f.o.Fix(nil, ""); err != nil { // It can be tried again.
+		t.Error(err)
+	}
+}
+
 func TestBudgetAppliesToReviews(t *testing.T) {
 	t.Parallel()
 	f := reviewed(t, 1)
