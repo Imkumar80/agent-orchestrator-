@@ -21,7 +21,7 @@ func watch(t *testing.T, handler http.HandlerFunc) error {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	c, _ := client.New(server.URL)
-	_, _, _, err := waitForSession(context.Background(), c, "ses", 0)
+	_, _, _, err := waitForSession(context.Background(), c, "ses", func(domain.TokenUsage) bool { return false })
 	return err
 }
 

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -76,5 +77,36 @@ func TestStopTaskWaitsForTheSession(t *testing.T) {
 	c, _ := New(server.URL)
 	if err := c.StopTask(context.Background(), "t 1"); err != nil || cancels.Load() != 1 {
 		t.Errorf("error = %v, cancellations = %d", err, cancels.Load())
+	}
+}
+
+func TestUnreachableMeansThatNothingWasSent(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	// The first request arrives; only the redirect leads to a closed port.
+	server := httptest.NewServer(http.RedirectHandler(gone.URL, http.StatusTemporaryRedirect))
+	defer server.Close()
+	for url, want := range map[string]bool{gone.URL: true, server.URL: false} {
+		c, _ := New(url)
+		_, err := c.CreateTask(context.Background(), domain.Task{ID: "t"})
+		if err == nil || errors.Is(err, ErrUnreachable) != want {
+			t.Errorf("%s: error = %v, want ErrUnreachable: %t", url, err, want)
+		}
+	}
+}
+
+func TestCancellationAfterALostTaskIsNotUnreachable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		_ = server.Listener.Close()
+		time.AfterFunc(400*time.Millisecond, cancel) // During the second wait.
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+	c, _ := New(server.URL)
+	if _, err := c.CreateTask(ctx, domain.Task{ID: "t"}); err == nil || errors.Is(err, ErrUnreachable) {
+		t.Errorf("error = %v", err)
 	}
 }

@@ -123,16 +123,14 @@ func (r *Repository) SearchMemories(ctx context.Context, q domain.MemorySearchQu
 	}
 	terms := memoryTerms(q.Query)
 	if len(terms) > 0 {
-		query += ` AND (`
-		for i, term := range terms {
-			if i > 0 {
-				query += ` OR `
-			}
-			query += `lower(content) LIKE ? OR lower(summary) LIKE ? OR lower(tags_json) LIKE ?`
-			wild := "%" + term + "%"
-			args = append(args, wild, wild, wild)
+		// One value for all terms: a condition for each would exceed SQLite's
+		// expression depth with a long task description.
+		list, err := json.Marshal(terms)
+		if err != nil {
+			return nil, err
 		}
-		query += `)`
+		query += ` AND EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(content), value) OR instr(lower(summary), value) OR instr(lower(tags_json), value))`
+		args = append(args, string(list))
 	}
 	for _, tag := range q.Tags {
 		query += ` AND EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE lower(value)=lower(?))`

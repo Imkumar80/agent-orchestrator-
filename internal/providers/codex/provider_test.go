@@ -149,6 +149,16 @@ func TestObserveFailureReasonDeduplicatesAndBoundsReason(t *testing.T) {
 	}
 }
 
+func TestFailureReasonHidesAKeyBeforeItIsShortened(t *testing.T) {
+	run := &processRun{}
+	// The limit of 500 characters falls inside the key.
+	line, _ := json.Marshal(map[string]any{"type": "error", "message": strings.Repeat("x", 487) + " sk-SHORTaBCDEFGHIJKLMNOP"})
+	observeFailureReason(run, line)
+	if strings.Contains(run.failureReason, "SHORT") {
+		t.Errorf("reason = %q", run.failureReason[480:])
+	}
+}
+
 func TestFailureReasonKeepsLastErrorAndIdentity(t *testing.T) {
 	run := &processRun{}
 	observeFailureReason(run, []byte(`{"type":"error","message":"Reconnecting... 1/5"}`))
@@ -525,6 +535,10 @@ func TestStartPreservesUnicodeAndSpecialCharactersInWorkingDirectory(t *testing.
 func TestNewProviderRejectsMissingExecutable(t *testing.T) {
 	if _, err := NewProvider(Config{ExecutablePath: t.TempDir() + "\\missing-codex.exe"}); err == nil {
 		t.Fatal("NewProvider() error = nil, want missing executable error")
+	}
+	t.Setenv("PATH", t.TempDir())
+	if _, err := NewProvider(Config{}); err == nil || !strings.Contains(err.Error(), "CODEX_EXECUTABLE") {
+		t.Fatalf("NewProvider() error = %v, want what to do next", err)
 	}
 }
 

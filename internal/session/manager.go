@@ -8,15 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 	"github.com/Imkumar80/agent-orchestrator-/internal/memory"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 const (
@@ -628,12 +629,18 @@ func withReason(message string, err error) string {
 	return message
 }
 
-// secretValue finds common credential formats in text that came from an agent.
-var secretValue = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;]+|\b(?:sk|gh[a-z]|github_pat|xox[a-z]|AKIA)[-_]?[A-Za-z0-9_-]{12,}`)
-
 func boundedFailureReason(reason string) string {
-	reason = secretValue.ReplaceAllString(reason, "${1}[redacted]")
 	reason = strings.ToValidUTF8(reason, "�")
+	reason = redact.Error(reason)
+	// Agent text must not control the terminal. What is left of a terminal code can
+	// look like the start of a value, so redact again.
+	reason = strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, reason)
+	reason = redact.Error(reason)
 	reason = strings.TrimSpace(reason)
 	runes := []rune(reason)
 	if len(runes) > 500 {

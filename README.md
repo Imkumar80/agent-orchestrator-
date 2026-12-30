@@ -126,7 +126,21 @@ flowchart TD
 
 ## Multi-agent execution
 
-One server can run many tasks at once, with the same or different agents. Start each `run` in its own terminal. There is no scheduler that divides one goal between agents: every task is independent, and you choose its agent.
+One server can run many tasks at once, with the same or different agents. There are two ways to use that:
+
+- **`run`**: independent tasks. Start each in its own terminal and choose its agent.
+- **`objective`** (experimental): one larger goal. An agent proposes a graph of tasks, you approve it, and the coordinator runs the tasks in dependency order, tests and integrates each one, and asks you before anything is merged. See [Objectives](docs/objectives.md).
+
+```powershell
+agent-orchestrator objective start --description "Add rate limiting to the API and document it" --agents codex,claude --budget 2000000 -- go test ./...
+agent-orchestrator objective approve OBJECTIVE_ID
+agent-orchestrator objective show OBJECTIVE_ID
+agent-orchestrator objective accept OBJECTIVE_ID
+```
+
+Real Codex and Claude have completed four objectives in two small projects. One verified result still had two bugs that only a review found, so read the diff before `accept`. See the [results](docs/objectives.md#results-with-real-agents). Nothing here shows that several agents do better than one.
+
+For both:
 
 - **Isolation.** `run` creates a worktree from your last commit, in your user cache directory. Agents share the repository's Git history but not their working files. `task create` and the dashboard's New Task screen do **not** create a worktree; the agent works in the directory you name.
 - **Tracking.** Each attempt is one session with its own ID, status, token usage and process tree. Operations on one session are serialized without blocking the others.
@@ -182,7 +196,7 @@ go build -o agent-orchestrator ./cmd/orchestrator
 ./agent-orchestrator start
 ```
 
-`setup` asks for a workspace, address, database and providers, and saves a profile after you confirm. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
+`setup` asks for a workspace, address, database and providers. The workspace must contain the repositories that you want to work in; its default is the current folder. At `Provider`, type `codex`: pressing Enter skips it, and the server does not start without an agent. Type `yes` at the end to save. `start` runs the server, checks it with `doctor` and opens the dashboard. Quitting the dashboard also stops a server that `start` launched.
 
 To run only the server, use `./agent-orchestrator serve`, then open the dashboard from another terminal with `./agent-orchestrator tui`. This also works without `setup`, using defaults and [environment variables](#configuration).
 
@@ -213,7 +227,7 @@ Read the diff, then merge it with the task ID that `run` printed:
 agent-orchestrator accept TASK_ID
 ```
 
-`accept` commits the agent's work, merges it into your current branch, and removes the worktree and its branch. It never pushes. It refuses runs that did not pass unless you add `--force`, and stops if you have uncommitted changes to tracked files, if the worktree has unstaged edits, or if the merge conflicts.
+`accept` commits the agent's work, merges it into your current branch, and removes the worktree and its branch. It never pushes. It refuses runs that did not pass unless you add `--force`, and stops if you have uncommitted changes to tracked files, if you have an unfinished merge of your own, if the worktree has unstaged edits, if another `accept` is running in the repository, or if the merge conflicts.
 
 **The test command is not sandboxed.** It runs the agent's code with your permissions. A pass means only that the command succeeded, so read the diff, especially changes to tests.
 
@@ -294,6 +308,7 @@ internal/
   domain/             Task, session, event and memory types
   events/             In-memory event broker
   memory/             Memory validation, ranking and formatting
+  objective/          Task graph, scheduling, integration and recovery for objectives
   orchestrator/       Coordinator and single-step planner
   ports/              Interfaces between the core and its adapters
   process/            Process supervision for Windows and Unix
@@ -350,10 +365,10 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 - **Real-agent evidence is small.** All ACP tests with real models were small tasks on Windows. Linux is covered by automated tests with fake agents.
 - **ACP agents differ** in modes, permission requests, cancellation and token reports. Each agent and version needs its own test.
 - **Events are live only.** They are not stored or replayed after a disconnect or restart.
-- **Recovery does not resume work.** Interrupted tasks must be started again.
+- **Recovery does not resume a session.** An interrupted agent must be started again. An objective keeps its finished tasks and asks you before it repeats one whose end is unknown.
 - **Token reports vary.** Built-in Codex reports usage during a run. ACP agents report it at the end of a turn, so `--budget` is checked only between attempts, and a cancelled turn may report nothing.
 - **`/health`** shows only that the server is alive, not that a provider is ready.
-- **Experimental:** Antigravity and `run --context`.
+- **Experimental:** `objective`, Antigravity and `run --context`.
 
 ## Roadmap
 
@@ -363,7 +378,7 @@ The [memory guide](docs/memory.md) covers scoring and the API.
 
 - Better context retrieval and context optimization
 - More robust memory and project-level knowledge
-- Multi-agent planning and scheduling
+- Objectives in larger projects, and a comparison with a single agent
 - Live codebase visualization
 - More tested provider integrations
 - Broader concurrency and failure testing, including crashes and cancellation with several real agents
@@ -434,12 +449,12 @@ Environment variables override the `setup` profile. The server does not load `.e
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ORCHESTRATOR_HTTP_ADDR` | `127.0.0.1:8080` | Listen address |
-| `ORCHESTRATOR_SERVER_URL` | `http://127.0.0.1:8080` | Server that the CLI uses; `--server URL` overrides it |
+| `ORCHESTRATOR_SERVER_URL` | The `setup` profile's address, or `http://127.0.0.1:8080` | Server that the CLI uses; `--server URL` overrides it |
 | `ORCHESTRATOR_API_TOKEN` | Empty | At least 32 characters. When set, every request except `/health` needs it. Required for a non-loopback address |
 | `ORCHESTRATOR_WORKSPACE` | Empty | Tasks may start only inside this directory or in `run` worktrees. Empty allows any directory |
 | `ORCHESTRATOR_SQLITE_PATH` | `./data/orchestrator.db` | Database path. Keep it on a local disk |
 | `ORCHESTRATOR_ENABLED_PROVIDERS` | `codex` | Comma-separated agent names. Names other than `codex` need an ACP definition |
-| `ORCHESTRATOR_ACP_CONFIG` | Empty | [ACP agent definitions](docs/provider-expansion/acp-runtime-configuration.md) as JSON. A definition named `codex` replaces the built-in adapter |
+| `ORCHESTRATOR_ACP_CONFIG` | Not set | [ACP agent definitions](docs/provider-expansion/acp-runtime-configuration.md) as JSON. A definition named `codex` replaces the built-in adapter |
 | `ORCHESTRATOR_AGENT_ENV` | Empty | Secret-looking variables that agents may see, by name |
 | `ORCHESTRATOR_MAX_ACTIVE_TASKS` | `32` | Sessions that may run at once |
 | `ORCHESTRATOR_MAX_MESSAGE_BYTES` | `8388608` | Largest agent message, from 64 KiB to 64 MiB. A longer one fails the task |
@@ -482,13 +497,16 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
 | Problem | What to do |
 | --- | --- |
 | `doctor` cannot connect | Start the server. If you changed its address, set `ORCHESTRATOR_SERVER_URL` to match |
-| Codex is unavailable or a task does not start | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
+| `no agent is enabled` | Run `setup` again and type `codex` at `Provider` |
+| The port is already in use | Run `setup` again and choose another port |
+| Codex is unavailable, or a task does not start or fails with `401` | Run `codex --version` and `codex login status` in the server's environment, and check `ORCHESTRATOR_ENABLED_PROVIDERS` |
 | Codex says that the model is not supported | Pass a model that your account can use, with `--model` or `CODEX_MODEL` |
 | An ACP agent fails or changes nothing | See [ACP troubleshooting](docs/provider-expansion/real-acp.md#troubleshooting) |
 | Events are missing | They are not replayed. Use `session get` for the saved state |
 
 ### More documentation
 
+- [Objectives: several agents on one goal](docs/objectives.md)
 - [Setup, readiness and dashboard behaviour](docs/productization.md)
 - [Codex process audit](docs/codex-runtime-audit.md)
 - [ACP protocol client](docs/provider-expansion/acp-v1-foundation.md), [ACP adapter](docs/provider-expansion/acp-provider-adapter.md) and [process supervisor](docs/provider-expansion/process-supervisor.md)

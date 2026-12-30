@@ -17,6 +17,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 // processHandle is only a test seam over the shared supervisor, never an OS
@@ -607,7 +608,7 @@ func (p *Provider) permissions(r *execution) protocol.PermissionHandler {
 		}
 		data, _ := json.Marshal(map[string]any{"kind": "permission_request", "option_count": len(req.Options), "tool_call_id": tool.ID, "tool_kind": tool.Kind, "policy": p.config.PermissionPolicy, "decision": decision})
 		select {
-		case r.aux <- data:
+		case r.aux <- redact.JSON(data):
 		default:
 			r.fail(protocol.ErrBackpressure)
 			return protocol.PermissionOutcome{Outcome: "cancelled"}, protocol.ErrBackpressure

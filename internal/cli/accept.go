@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/storage/sqlite"
 )
 
 const acceptUsage = "usage: agent-orchestrator accept [--repo DIR] [--message TEXT] [--force] TASK_ID"
@@ -40,8 +42,24 @@ func (r Runner) accept(ctx context.Context, args []string) error {
 
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
+		return fmt.Errorf("use this command inside a Git repository, or name one with --repo: %w", err)
+	}
+	// Two merges into one checkout at the same time can undo each other's work.
+	common, err := git(ctx, root, "rev-parse", "--git-common-dir")
+	if err != nil {
 		return err
 	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(root, common)
+	}
+	lock, err := sqlite.LockDatabase(filepath.Join(common, "agent-orchestrator-accept"))
+	if errors.Is(err, sqlite.ErrDatabaseLocked) {
+		return errors.New("another accept is running in this repository; nothing was changed, so try again when it has finished")
+	}
+	if err != nil {
+		return fmt.Errorf("lock the repository: %w", err)
+	}
+	defer lock.Close()
 	worktree, err := branchWorktree(ctx, root, branch)
 	if err != nil {
 		return err
@@ -66,6 +84,10 @@ func (r Runner) accept(ctx context.Context, args []string) error {
 	}
 	if target == branch {
 		return errors.New("run accept from your own checkout, not from the run's worktree")
+	}
+	// A resolved merge can look clean, and a failed merge below is aborted.
+	if _, err := git(ctx, root, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+		return errors.New("finish or abort your own merge first; if an interrupted accept left it, `git merge --abort` clears it")
 	}
 	dirty, err := git(ctx, root, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
@@ -148,7 +170,7 @@ func branchWorktree(ctx context.Context, root, branch string) (string, error) {
 			return path, nil
 		}
 	}
-	return "", fmt.Errorf("this repository has no worktree for %s", branch)
+	return "", fmt.Errorf("this repository has no worktree for %s; use the task ID that 'run' printed, in the repository where you ran it", branch)
 }
 
 func findRunRecord(path, id string) (runRecord, bool, error) {

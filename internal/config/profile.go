@@ -38,12 +38,49 @@ type ProviderProfile struct {
 	ClaudeCLI string `json:"claude_cli,omitempty"`
 }
 
-func DefaultProfilePath() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
+// profileFolder returns the user's configuration folder on a system (a GOOS
+// value). An error says why no profile may be saved there. Reading ignores the
+// error: without a folder there is no default profile.
+func profileFolder(system string, lookup func(string) (string, bool)) (string, error) {
+	home, hasHome := lookup("HOME")
+	switch system {
+	case "windows":
+		dir, _ := lookup("APPDATA")
+		if dir == "" {
+			return "", errors.New("%APPDATA% is not defined")
+		}
+		return dir, nil
+	case "darwin", "ios":
+		if home == "" {
+			return "", errors.New("$HOME is not defined")
+		}
+		return filepath.Join(home, "Library", "Application Support"), nil
 	}
-	return filepath.Join(dir, "agent-orchestrator", "config.json"), nil
+	if dir, _ := lookup("XDG_CONFIG_HOME"); dir != "" {
+		if !strings.HasPrefix(dir, "/") {
+			return dir, errors.New("path in $XDG_CONFIG_HOME is relative")
+		}
+		return dir, nil
+	}
+	if home != "" {
+		return filepath.Join(home, ".config"), nil
+	}
+	err := errors.New("neither $XDG_CONFIG_HOME nor $HOME are defined")
+	if hasHome {
+		return ".config", err
+	}
+	return "", err
+}
+
+// DefaultProfilePath returns where setup saves the profile, which is where
+// ProfileLookup reads it.
+func DefaultProfilePath(lookup func(string) (string, bool)) (string, error) {
+	return defaultProfilePath(runtime.GOOS, lookup)
+}
+
+func defaultProfilePath(system string, lookup func(string) (string, bool)) (string, error) {
+	dir, err := profileFolder(system, lookup)
+	return filepath.Join(dir, "agent-orchestrator", "config.json"), err
 }
 func ReadProfile(path string) (Profile, error) {
 	var p Profile
@@ -138,6 +175,10 @@ func SaveProfile(path string, p Profile) error {
 // ProfileLookup preserves environment precedence. Explicit missing profiles fail;
 // a missing default profile preserves the original environment-only deployment.
 func ProfileLookup(lookup func(string) (string, bool)) (func(string) (string, bool), *Profile, error) {
+	return profileLookup(runtime.GOOS, lookup)
+}
+
+func profileLookup(system string, lookup func(string) (string, bool)) (func(string) (string, bool), *Profile, error) {
 	if lookup == nil {
 		return nil, nil, errors.New("configuration environment lookup is nil")
 	}
@@ -145,21 +186,11 @@ func ProfileLookup(lookup func(string) (string, bool)) (func(string) (string, bo
 	if !explicit {
 		// Use the injected environment for deterministic embedding/tests as well
 		// as normal CLI use; never accidentally load a different user's profile.
-		base := ""
-		if runtime.GOOS == "windows" {
-			base, _ = lookup("APPDATA")
-		} else {
-			base, _ = lookup("XDG_CONFIG_HOME")
-			if base == "" {
-				if home, ok := lookup("HOME"); ok {
-					base = filepath.Join(home, ".config")
-				}
-			}
-		}
-		if base == "" {
+		folder, _ := profileFolder(system, lookup)
+		if folder == "" {
 			return lookup, nil, nil
 		}
-		path = filepath.Join(base, "agent-orchestrator", "config.json")
+		path, _ = defaultProfilePath(system, lookup)
 	}
 	p, err := ReadProfile(path)
 	if errors.Is(err, os.ErrNotExist) && !explicit {

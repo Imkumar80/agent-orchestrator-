@@ -53,9 +53,17 @@ func TestHardeningAgent(t *testing.T) {
 		}
 	}()
 	out := json.NewEncoder(os.Stdout)
-	reply := func(id json.RawMessage, result any) {
-		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	var writing sync.Mutex
+	send := func(message map[string]any) {
+		writing.Lock()
+		defer writing.Unlock()
+		message["jsonrpc"] = "2.0"
+		_ = out.Encode(message)
 	}
+	reply := func(id json.RawMessage, result any) {
+		send(map[string]any{"id": id, "result": result})
+	}
+	native := fmt.Sprintf("native-%d", os.Getpid())
 	in := bufio.NewReader(os.Stdin)
 	var pending json.RawMessage
 	stubborn := false
@@ -79,13 +87,28 @@ func TestHardeningAgent(t *testing.T) {
 			time.Sleep(delay)
 			reply(request.ID, map[string]any{"protocolVersion": 1})
 		case "session/new":
-			reply(request.ID, map[string]any{"sessionId": fmt.Sprintf("native-%d", os.Getpid())})
+			reply(request.ID, map[string]any{"sessionId": native})
 		case "session/prompt":
 			switch {
+			case bytes.Contains(request.Params, []byte("leaks keys")):
+				leakKeys(func(text string) {
+					send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": native, "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}}}})
+				})
+				send(map[string]any{"id": request.ID, "error": map[string]any{"code": -32000, "message": "refused: " + hiddenKey}})
 			case bytes.Contains(request.Params, []byte("stubborn")):
 				stubborn = true
 			case bytes.Contains(request.Params, []byte("hang")):
 				pending = request.ID
+			case workName.Match(request.Params):
+				pending = request.ID
+				go func() {
+					work(string(workName.Find(request.Params)), func(text string) {
+						send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": native, "update": map[string]any{
+							"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}}}})
+					})
+					reply(request.ID, map[string]any{"stopReason": "end_turn"})
+				}()
 			default:
 				reply(request.ID, map[string]any{"stopReason": "end_turn"})
 			}

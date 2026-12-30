@@ -21,6 +21,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 const (
@@ -192,7 +193,7 @@ func resolveExecutable(configured string) (string, []string, error) {
 	executable, err := exec.LookPath(name)
 	if err != nil {
 		if configured == "" {
-			return "", nil, fmt.Errorf("locate Codex CLI: %w", err)
+			return "", nil, fmt.Errorf("locate Codex CLI: %w; install it, or set CODEX_EXECUTABLE to its path", err)
 		}
 		return "", nil, fmt.Errorf("validate Codex CLI executable %q: %w", configured, err)
 	}
@@ -515,9 +516,9 @@ func (p *Provider) readOutput(run *processRun, reader io.Reader, stream string) 
 			observeUsage(run, line)
 		}
 		if stream == "stdout" && json.Valid(line) {
-			value = json.RawMessage(line)
+			value = json.RawMessage(redact.JSON(line))
 		} else {
-			value = string(line)
+			value = redact.Event(string(line))
 		}
 		payload, err := json.Marshal(map[string]any{"stream": stream, "data": value})
 		if err != nil {
@@ -766,7 +767,8 @@ func observeFailureReason(run *processRun, line []byte) {
 	if !utf8.ValidString(reason) {
 		reason = strings.ToValidUTF8(reason, "�")
 	}
-	reason = truncateUTF8(strings.TrimSpace(reason), 500)
+	// Hide keys first: the cut could leave a part that nobody recognises.
+	reason = truncateUTF8(strings.TrimSpace(redact.Error(reason)), 500)
 	if reason == "" {
 		return
 	}

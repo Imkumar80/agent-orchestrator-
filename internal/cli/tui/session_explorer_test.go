@@ -2,8 +2,10 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -241,6 +243,20 @@ func TestSessionDetailRendersIncomingEventAndBoundsEventList(t *testing.T) {
 	}
 	if got := eventPayloadText([]byte(`"plain provider payload"`)); !strings.Contains(got, "plain provider payload") {
 		t.Fatalf("non-object payload was not displayed: %q", got)
+	}
+}
+
+func TestEventPayloadEscapesTerminalControls(t *testing.T) {
+	// U+E0067 is a format character that needs a surrogate pair.
+	payload := "{\"text\":\"\u009b2J \u009d0;x \u202e \u007f \U000e0067 नमस्ते é 你好 🙂\"}"
+	want := `{"text":"\u009b2J \u009d0;x \u202e \u007f \udb40\udc67 नमस्ते é 你好 🙂"}`
+	got := eventPayloadText([]byte(payload))
+	if got != want {
+		t.Errorf("payload = %+q, want %+q", got, want)
+	}
+	var before, after any
+	if json.Unmarshal([]byte(payload), &before) != nil || json.Unmarshal([]byte(got), &after) != nil || !reflect.DeepEqual(before, after) {
+		t.Error("escaping changed the JSON value")
 	}
 }
 

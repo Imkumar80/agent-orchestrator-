@@ -92,7 +92,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	}
 	root, err := git(ctx, *repo, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return err
+		return fmt.Errorf("use this command inside a Git repository, or name one with --repo: %w", err)
 	}
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD")
 	if err != nil {
@@ -204,7 +204,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			limit = *budget - used.Total()
 		}
 		refusals := countRefusals(ctx, c, response.Session.ID)
-		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, limit)
+		session, stopped, live, err := waitForSession(ctx, c, response.Session.ID, func(usage domain.TokenUsage) bool { return limit > 0 && usage.Total() >= limit })
 		if err != nil {
 			failure = fmt.Errorf("wait for session (worktree kept at %s): %w", worktree, err)
 			usageKnown = false
@@ -252,24 +252,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 			fmt.Fprintln(r.Err, "note: the test command runs the agent's code with your permissions, outside any sandbox")
 		}
 		fmt.Fprintf(r.Out, "Testing: %s\n", strings.Join(test, " "))
-		var output bytes.Buffer
-		testCtx, stopTest := ctx, context.CancelFunc(func() {})
-		if *testTimeout > 0 {
-			testCtx, stopTest = context.WithTimeout(ctx, *testTimeout)
-		}
-		command := exec.CommandContext(testCtx, test[0], test[1:]...)
-		stopTreeOnCancel(command)
-		command.WaitDelay = testOutputGrace
-		command.Dir = worktree
-		// One writer for both streams: os/exec then never writes concurrently.
-		both := io.MultiWriter(r.Out, &output)
-		command.Stdout, command.Stderr = both, both
-		testErr := command.Run()
-		timedOut := ctx.Err() == nil && testCtx.Err() != nil
-		stopTest()
-		if errors.Is(testErr, exec.ErrWaitDelay) {
-			testErr = nil // The command succeeded, but a program it left running kept its output open.
-		}
+		output, timedOut, testErr := runTest(ctx, r.Out, worktree, test, *testTimeout)
 		if testErr == nil {
 			failure = nil
 			current.Verification = "passed"
@@ -307,7 +290,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		}
 		closeAttempt()
 		task.Context = "" // Out of date once the agent has changed the code.
-		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(dropProgress(output.String()), maxFailureBytes)
+		task.Description = "The tests failed. Fix the code so they pass; do not edit the tests.\n\nOutput of `" + strings.Join(test, " ") + "`:\n" + clip(dropProgress(output), maxFailureBytes)
 		if canContinue {
 			task.ContinueSessionID = session.ID
 		} else {
@@ -345,6 +328,30 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	}
 	fmt.Fprintf(r.Out, "\nResult    %s\nTokens    %s\nWorktree  %s\nBranch    %s (changes staged, not committed or merged)\n%sTo discard: git worktree remove --force \"%s\", then git branch -D %s\n", result, tokens, worktree, branch, keep, worktree, branch)
 	return failure
+}
+
+// runTest runs the test command in dir. An exec.ExitError means that the tests
+// failed; any other error means that the command did not finish.
+func runTest(ctx context.Context, out io.Writer, dir string, test []string, timeout time.Duration) (output string, timedOut bool, err error) {
+	var buffer bytes.Buffer
+	testCtx, stopTest := ctx, context.CancelFunc(func() {})
+	if timeout > 0 {
+		testCtx, stopTest = context.WithTimeout(ctx, timeout)
+	}
+	defer stopTest()
+	command := exec.CommandContext(testCtx, test[0], test[1:]...)
+	stopTreeOnCancel(command)
+	command.WaitDelay = testOutputGrace
+	command.Dir = dir
+	// One writer for both streams: os/exec then never writes concurrently.
+	both := io.MultiWriter(out, &buffer)
+	command.Stdout, command.Stderr = both, both
+	err = command.Run()
+	timedOut = ctx.Err() == nil && testCtx.Err() != nil
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // The command succeeded, but a program it left running kept its output open.
+	}
+	return buffer.String(), timedOut, err
 }
 
 // dropUnstaged returns the run's worktree to the staged agent work.
@@ -402,9 +409,12 @@ func startFailure(ctx context.Context, c *client.Client, id domain.TaskID, err e
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	var answered *client.APIError
+	if errors.Is(err, client.ErrUnreachable) {
+		return err // The request never reached a server.
+	}
 	if !errors.As(err, &answered) {
 		if stopErr := c.StopTask(stopCtx, id); stopErr != nil {
-			return fmt.Errorf("%w (could not confirm that no agent is running for %s: %v)", err, id, stopErr)
+			return fmt.Errorf("%w\nwarning: the agent may still be running and using tokens for task %s, because the server could not confirm its state (%v); when the server is reachable, find the task with 'agent-orchestrator session list --json' and stop it with 'agent-orchestrator session cancel SESSION_ID'", err, id, stopErr)
 		}
 		return err
 	}
@@ -443,10 +453,10 @@ func countRefusals(ctx context.Context, c *client.Client, id domain.SessionID) f
 }
 
 // waitForSession polls until the session ends. Cancelling the command also
-// cancels the session, so an agent is not left spending tokens unattended. A
-// positive limit cancels the session once its reported tokens reach it. The
-// results say whether that happened and whether usage was seen while running.
-func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID, limit int64) (session domain.Session, stopped, live bool, err error) {
+// cancels the session, so an agent is not left spending tokens unattended. The
+// session is also cancelled once overBudget says so about its reported tokens.
+// The results say whether that happened and whether usage was seen while running.
+func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID, overBudget func(domain.TokenUsage) bool) (session domain.Session, stopped, live bool, err error) {
 	ticker := time.NewTicker(runPollInterval)
 	defer ticker.Stop()
 	var failingSince time.Time
@@ -474,7 +484,7 @@ func waitForSession(ctx context.Context, c *client.Client, id domain.SessionID, 
 		}
 		if err == nil && session.Usage != nil {
 			live = true
-			if limit > 0 && !stopped && session.Usage.Total() >= limit {
+			if !stopped && overBudget(*session.Usage) {
 				if _, err := c.CancelSession(ctx, id); err != nil && ctx.Err() == nil {
 					return session, stopped, live, fmt.Errorf("could not stop session %s at the token budget, it may still be running: %w", id, err)
 				}

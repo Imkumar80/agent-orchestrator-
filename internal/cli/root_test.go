@@ -243,6 +243,20 @@ func TestLogsStreamsMultipleEventsAndStopsOnDisconnect(t *testing.T) {
 	}
 }
 
+func TestLogsEscapeTerminalControls(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: provider.output\ndata: {\"id\":\"1\",\"type\":\"provider.output\",\"payload\":{\"text\":\"\u009b2J \u009d0;x \u202e \u007f नमस्ते é 你好 🙂\"}}\n\n")
+	}))
+	defer server.Close()
+	var out strings.Builder
+	r := Runner{Out: &out, Err: io.Discard, LookupEnv: emptyEnv}
+	_ = r.Run(context.Background(), []string{"--server", server.URL, "session", "logs", "s1"})
+	if want := `{"text":"\u009b2J \u009d0;x \u202e \u007f नमस्ते é 你好 🙂"}`; !strings.Contains(out.String(), want) {
+		t.Errorf("logs = %+q, want %+q in them", out.String(), want)
+	}
+}
+
 func emptyEnv(string) (string, bool) { return "", false }
 
 type signalWriter struct {

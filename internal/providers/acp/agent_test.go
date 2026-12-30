@@ -224,6 +224,10 @@ func TestACPAgent(t *testing.T) {
 			case "large-update":
 				size, _ := strconv.Atoi(os.Getenv("ORCH_ACP_SIZE"))
 				update("agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": strings.Repeat("a", size)}})
+			case "terminal-output":
+				for _, fields := range codexTerminalUpdates() {
+					update(fields["sessionUpdate"].(string), fields)
+				}
 			}
 			if mode == "wrong-native" {
 				native = "foreign-session"
@@ -367,6 +371,37 @@ func TestACPAgent(t *testing.T) {
 		}
 	}
 	os.Exit(0)
+}
+
+// codexTerminalUpdates has the shapes that codex-acp 2.18.0 sends to a client without
+// terminal capabilities: a command with a terminal, then a file read without one.
+// Everything that contains SECRET is added here and must not be published.
+func codexTerminalUpdates() []map[string]any {
+	size, _ := strconv.Atoi(os.Getenv("ORCH_ACP_SIZE"))
+	output := func(id, data string) map[string]any {
+		return map[string]any{"data": data, "terminal_id": id, "password": "SECRET-1", "unknown": map[string]any{"x": "SECRET-2"}}
+	}
+	return []map[string]any{
+		{"sessionUpdate": "tool_call", "toolCallId": "cmd", "kind": "execute", "title": "go test", "status": "in_progress",
+			"rawInput": map[string]any{"command": "go test", "cwd": "/work"},
+			"content":  []any{map[string]any{"type": "terminal", "terminalId": "cmd", "_meta": map[string]any{"terminal_output_delta": output("cmd", "SECRET-3")}}},
+			"_meta":    map[string]any{"terminal_info": map[string]any{"cwd": "SECRET-4", "terminal_id": "cmd"}, "terminal_output_delta": output("cmd", "SECRET-5")}},
+		{"sessionUpdate": "tool_call_update", "toolCallId": "cmd",
+			"_meta": map[string]any{"terminal_output_delta": output("cmd", "ok line 1\n"), "api_key": "SECRET-6", "jetbrains": map[string]any{"air": "SECRET-7"}}},
+		{"sessionUpdate": "tool_call_update", "toolCallId": "cmd", "status": "failed",
+			"_meta": map[string]any{"terminal_exit": map[string]any{"exit_code": 3, "signal": nil, "terminal_id": "cmd", "secret": "SECRET-8"}}},
+		{"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed", "rawOutput": map[string]any{"exit_code": 0},
+			"_meta": map[string]any{"terminal_output_delta": output("read", "START"+strings.Repeat(os.Getenv("ORCH_ACP_TEXT"), size)+"END")}},
+		// Wrong types, the wrong level and the wrong kind of update.
+		{"sessionUpdate": "tool_call_update", "toolCallId": "bad",
+			"_meta": map[string]any{"terminal_output_delta": map[string]any{"data": map[string]any{"x": "SECRET-9"}, "terminal_id": "bad"},
+				"terminal_exit": map[string]any{"exit_code": "SECRET-10", "terminal_id": "bad"}}},
+		{"sessionUpdate": "tool_call_update", "toolCallId": "bad",
+			"_meta": map[string]any{"terminal_output_delta": "SECRET-11", "terminal_exit": map[string]any{"exit_code": 1, "terminal_id": []any{"SECRET-12"}}}},
+		{"sessionUpdate": "tool_call_update", "toolCallId": "bad",
+			"rawOutput": map[string]any{"_meta": map[string]any{"terminal_output_delta": output("bad", "SECRET-13")}}},
+		{"sessionUpdate": "future_variant", "_meta": map[string]any{"terminal_output_delta": output("bad", "SECRET-14")}},
+	}
 }
 
 // modelOptions mixes a non-select option with grouped values, as ACP permits.

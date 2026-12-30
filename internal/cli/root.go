@@ -122,6 +122,8 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 		return r.start(ctx, apiClient, server, args[1:])
 	case "run":
 		return r.run(ctx, apiClient, args[1:])
+	case "objective":
+		return r.objective(ctx, apiClient, args[1:])
 	case "task":
 		return r.task(ctx, apiClient, args[1:])
 	case "session":
@@ -179,6 +181,7 @@ Commands:
   serve                         Start the orchestration HTTP server
   run                           Run a task in a git worktree, then test the result
   accept TASK_ID                Merge the result of a run and remove its worktree
+  objective start               Divide a larger goal between agents (see objective --help)
   task create                   Create and start a task
   session get <session_id>      Show a session
   session cancel <session_id>  Interrupt a session
@@ -330,7 +333,7 @@ func (r Runner) session(ctx context.Context, c *client.Client, args []string) er
 			if stamp.IsZero() {
 				stamp = time.Now()
 			}
-			payload := strings.TrimSpace(string(event.Payload))
+			payload := strings.TrimSpace(client.TerminalSafe(event.Payload))
 			if payload != "" && payload != "null" {
 				fmt.Fprintf(r.Out, "[%s] %s %s\n", stamp.Local().Format("15:04:05"), event.Type, payload)
 			} else {

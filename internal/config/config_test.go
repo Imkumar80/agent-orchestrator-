@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,5 +55,12 @@ func TestLoadFromLookupRejectsInvalidConfiguration(t *testing.T) {
 				t.Fatal("LoadFromLookup() error = nil")
 			}
 		})
+	}
+}
+
+func TestNoProviderErrorNamesSetup(t *testing.T) {
+	_, err := LoadFromLookup(func(k string) (string, bool) { return "", k == EnvEnabledProviders })
+	if err == nil || !strings.Contains(err.Error(), "agent-orchestrator setup") || !strings.Contains(err.Error(), EnvEnabledProviders) {
+		t.Fatalf("error = %v", err)
 	}
 }

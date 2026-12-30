@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Imkumar80/agent-orchestrator-/internal/redact"
 )
 
 // Stream.Close must unblock Read and Write. Adapters supply stdio plumbing or
@@ -180,12 +182,12 @@ func (t *Transport) diagnostic(err error) {
 // stray reports output that is not JSON-RPC at all, such as a log line. It is
 // never fatal: a report that does not fit in the queue is dropped.
 func (t *Transport) stray(frame []byte) {
-	text := frame
+	text := redact.Event(string(frame)) // Before the cut, which could leave part of a key.
 	if len(text) > 500 {
 		text = text[:500]
 	}
 	select {
-	case t.errors <- &StrayOutputError{Bytes: len(frame), Text: strings.ToValidUTF8(string(text), "")}:
+	case t.errors <- &StrayOutputError{Bytes: len(frame), Text: strings.ToValidUTF8(text, "")}:
 	default:
 	}
 }

@@ -195,7 +195,7 @@ func RunWithConfig(shutdownSignal context.Context, cfg config.Config) error {
 	case err := <-serveResult:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP server failed", "error", err)
-			serveErr = err
+			serveErr = fmt.Errorf("%w; if another program uses this address, choose another port with 'agent-orchestrator setup' or %s", err, config.EnvHTTPAddress)
 		}
 	case <-shutdownSignal.Done():
 		logger.Info("shutdown requested")
