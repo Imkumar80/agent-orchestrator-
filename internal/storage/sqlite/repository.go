@@ -249,7 +249,7 @@ func (r *Repository) SessionForTask(ctx context.Context, id domain.TaskID, reque
 		return domain.Session{}, false, err
 	}
 	var sessionID, storedHash string
-	err := r.db.QueryRowContext(ctx, `SELECT id, request_hash FROM sessions WHERE task_id = ? ORDER BY created_at, id LIMIT 1`, string(id)).Scan(&sessionID, &storedHash)
+	err := r.db.QueryRowContext(reading(ctx), `SELECT id, request_hash FROM sessions WHERE task_id = ? ORDER BY created_at, id LIMIT 1`, string(id)).Scan(&sessionID, &storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Session{}, false, nil
 	}
@@ -268,7 +268,7 @@ func (r *Repository) Get(ctx context.Context, id domain.SessionID) (domain.Sessi
 	if err := r.check(ctx); err != nil {
 		return domain.Session{}, err
 	}
-	value, err := scanSession(r.db.QueryRowContext(ctx, `
+	value, err := scanSession(r.db.QueryRowContext(reading(ctx), `
 SELECT id, task_id, provider, native_provider_session_id, status,
        created_at, updated_at, error_code, error_message, usage_json
 FROM sessions WHERE id = ?`, string(id)))
@@ -308,7 +308,7 @@ func (r *Repository) GetMemoryTrace(ctx context.Context, sessionID domain.Sessio
 		return domain.SessionMemoryTrace{}, err
 	}
 	var raw string
-	if err := r.db.QueryRowContext(ctx, `SELECT trace_json FROM session_memory_trace WHERE session_id=?`, string(sessionID)).Scan(&raw); err != nil {
+	if err := r.db.QueryRowContext(reading(ctx), `SELECT trace_json FROM session_memory_trace WHERE session_id=?`, string(sessionID)).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.SessionMemoryTrace{}, sql.ErrNoRows
 		}
@@ -326,7 +326,7 @@ func (r *Repository) List(ctx context.Context) ([]domain.Session, error) {
 	if err := r.check(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id, task_id, provider, native_provider_session_id, status, created_at, updated_at, error_code, error_message, usage_json FROM sessions ORDER BY created_at, id`)
+	rows, err := r.db.QueryContext(reading(ctx), `SELECT id, task_id, provider, native_provider_session_id, status, created_at, updated_at, error_code, error_message, usage_json FROM sessions ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list SQLite sessions: %w", err)
 	}
@@ -449,7 +449,7 @@ WHERE id = ? AND updated_at <= ?`,
 		return nil
 	}
 	var storedUpdatedAt string
-	if err := r.db.QueryRowContext(ctx, "SELECT updated_at FROM sessions WHERE id = ?", string(session.ID)).Scan(&storedUpdatedAt); err != nil {
+	if err := r.db.QueryRowContext(reading(ctx), "SELECT updated_at FROM sessions WHERE id = ?", string(session.ID)).Scan(&storedUpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("update SQLite session %q: %w", session.ID, domain.ErrSessionNotFound)
 		}
@@ -470,6 +470,14 @@ func (r *Repository) check(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
+
+// reading returns the context for a query. The driver forgets to close a query
+// that is cancelled just after its first row. Its connection then stays in that
+// old read transaction, so later writes on it fail with "database is locked" and
+// later reads return old data. Reads are short and WAL readers do not wait for
+// writers, so they are always finished instead; check refuses callers that have
+// already given up. Fixed in newer drivers (seen in modernc.org/sqlite v1.46.2).
+func reading(ctx context.Context) context.Context { return context.WithoutCancel(ctx) }
 
 func sessionArgs(session domain.Session) []any {
 	var errorCode, errorMessage any

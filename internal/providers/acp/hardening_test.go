@@ -244,7 +244,12 @@ func TestEndedExecutionsAreBounded(t *testing.T) {
 func TestProcessThatCannotStartIsAnError(t *testing.T) {
 	p, _, request := fixture(t, "", healthy)
 	p.config.Executable = filepath.Join(t.TempDir(), "uninstalled") // After the setup check.
-	if _, err := p.Start(bounded(t), request); err == nil {
+	_, err := p.Start(bounded(t), request)
+	if err == nil {
 		t.Fatal("started a program that does not exist")
+	}
+	var reason ports.ProviderFailureReason
+	if !errors.As(err, &reason) || !strings.Contains(reason.ProviderFailureReason(), "could not be started: ") || strings.Contains(reason.ProviderFailureReason(), "uninstalled") {
+		t.Fatalf("reason = %v, want the system's error without the path", reason)
 	}
 }

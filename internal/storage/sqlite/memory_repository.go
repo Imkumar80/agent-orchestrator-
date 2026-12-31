@@ -41,7 +41,7 @@ func (r *Repository) GetMemory(ctx context.Context, id domain.MemoryID) (domain.
 	if err := r.check(ctx); err != nil {
 		return domain.Memory{}, err
 	}
-	m, err := scanMemory(r.db.QueryRowContext(ctx, memorySelect+` WHERE id=?`, string(id)))
+	m, err := scanMemory(r.db.QueryRowContext(reading(ctx), memorySelect+` WHERE id=?`, string(id)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Memory{}, fmt.Errorf("get SQLite memory %q: %w", id, domain.ErrMemoryNotFound)
 	}
@@ -77,7 +77,7 @@ func (r *Repository) UpdateMemory(ctx context.Context, m domain.Memory) error {
 		return nil
 	}
 	var stored string
-	if err := r.db.QueryRowContext(ctx, "SELECT updated_at FROM memories WHERE id=?", string(m.ID)).Scan(&stored); err != nil {
+	if err := r.db.QueryRowContext(reading(ctx), "SELECT updated_at FROM memories WHERE id=?", string(m.ID)).Scan(&stored); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("update SQLite memory %q: %w", m.ID, domain.ErrMemoryNotFound)
 		}
@@ -141,7 +141,7 @@ func (r *Repository) SearchMemories(ctx context.Context, q domain.MemorySearchQu
 		query += ` LIMIT ?`
 		args = append(args, q.Limit)
 	}
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := r.db.QueryContext(reading(ctx), query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search SQLite memories: %w", err)
 	}
@@ -180,7 +180,7 @@ func (r *Repository) ArchiveMemory(ctx context.Context, id domain.MemoryID, at t
 		return nil
 	}
 	var archived sql.NullString
-	if err := r.db.QueryRowContext(ctx, "SELECT archived_at FROM memories WHERE id=?", string(id)).Scan(&archived); err != nil {
+	if err := r.db.QueryRowContext(reading(ctx), "SELECT archived_at FROM memories WHERE id=?", string(id)).Scan(&archived); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("archive SQLite memory %q: %w", id, domain.ErrMemoryNotFound)
 		}
