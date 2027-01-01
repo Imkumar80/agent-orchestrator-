@@ -221,7 +221,7 @@ func (p *Provider) Start(ctx context.Context, request ports.StartRequest) (ref p
 	}
 	started, err := p.start(process.Spec{Context: life, Executable: p.config.Executable, Args: p.config.Args, Directory: directory, Environment: environment, InteractiveStdin: true})
 	if err != nil {
-		return ref, err
+		return ref, &launchError{err}
 	}
 	r.mu.Lock()
 	r.proc = started

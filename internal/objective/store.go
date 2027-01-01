@@ -114,6 +114,16 @@ func OpenStore(ctx context.Context, file string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// query always finishes, unless ctx has already ended. The driver forgets to close
+// a query that is cancelled just after its first row, and that query's lock then
+// blocks every other process that saves. Every read of the store must avoid this.
+func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.db.QueryContext(context.WithoutCancel(ctx), query, args...)
+}
+
 // Save stores the objective together with the events that explain the change.
 func (s *Store) Save(ctx context.Context, o *Objective, events ...Event) error {
 	ctx = context.WithoutCancel(ctx) // What happened must be recorded, also while stopping.
@@ -143,8 +153,11 @@ func (s *Store) Save(ctx context.Context, o *Objective, events ...Event) error {
 
 // Load returns the saved state.
 func (s *Store) Load(ctx context.Context, id string) (*Objective, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var state []byte
-	err := s.db.QueryRowContext(ctx, "SELECT state_json FROM objectives WHERE id = ?", id).Scan(&state)
+	err := s.db.QueryRowContext(context.WithoutCancel(ctx), "SELECT state_json FROM objectives WHERE id = ?", id).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
@@ -157,7 +170,7 @@ func (s *Store) Load(ctx context.Context, id string) (*Objective, error) {
 
 // List returns all objectives, newest first.
 func (s *Store) List(ctx context.Context) ([]*Objective, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT state_json FROM objectives ORDER BY rowid DESC")
+	rows, err := s.query(ctx, "SELECT state_json FROM objectives ORDER BY rowid DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +192,7 @@ func (s *Store) List(ctx context.Context) ([]*Objective, error) {
 
 // Events returns an objective's history, oldest first.
 func (s *Store) Events(ctx context.Context, id string) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT time, task, kind, message FROM objective_events WHERE objective_id = ? ORDER BY seq", id)
+	rows, err := s.query(ctx, "SELECT time, task, kind, message FROM objective_events WHERE objective_id = ? ORDER BY seq", id)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +247,7 @@ func (s *Store) SaveTrace(ctx context.Context, objective string, attempt domain.
 
 // Traces returns what the agents of an objective did, oldest first.
 func (s *Store) Traces(ctx context.Context, objective string) ([]Trace, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT attempt, time, kind, text FROM attempt_events WHERE objective_id = ? ORDER BY seq", objective)
+	rows, err := s.query(ctx, "SELECT attempt, time, kind, text FROM attempt_events WHERE objective_id = ? ORDER BY seq", objective)
 	if err != nil {
 		return nil, err
 	}

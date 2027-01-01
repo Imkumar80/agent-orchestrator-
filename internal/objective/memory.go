@@ -207,7 +207,7 @@ func (s *Store) Decide(ctx context.Context, project, id, status string, always b
 
 func updateMemory(ctx context.Context, tx *sql.Tx, project, id string, change func(*Memory) error) error {
 	var data []byte
-	err := tx.QueryRowContext(ctx, "SELECT memory_json FROM project_memories WHERE id = ? AND project = ?", id, project).Scan(&data)
+	err := tx.QueryRowContext(context.WithoutCancel(ctx), "SELECT memory_json FROM project_memories WHERE id = ? AND project = ?", id, project).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("this project has no memory %q", id)
 	}
@@ -231,7 +231,7 @@ func updateMemory(ctx context.Context, tx *sql.Tx, project, id string, change fu
 
 // Memories returns everything stored for one project, oldest first.
 func (s *Store) Memories(ctx context.Context, project string) ([]Memory, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT memory_json FROM project_memories WHERE project = ? ORDER BY rowid", project)
+	rows, err := s.query(ctx, "SELECT memory_json FROM project_memories WHERE project = ? ORDER BY rowid", project)
 	if err != nil {
 		return nil, err
 	}

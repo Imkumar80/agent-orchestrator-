@@ -59,6 +59,11 @@ type reasonedError struct {
 func (e *reasonedError) Unwrap() error                 { return e.error }
 func (e *reasonedError) ProviderFailureReason() string { return e.reason }
 
+// launchError is the operating system's refusal to start the agent's program.
+type launchError struct{ error }
+
+func (e *launchError) Unwrap() error { return e.error }
+
 const forcedStopCode = "forced_stop_without_protocol_confirmation"
 
 // failureReason describes a failure for people. The only agent text it uses is
@@ -72,6 +77,7 @@ func failureReason(err error, stop protocol.StopReason) string {
 	var rpc *protocol.RPCError
 	var coded *Failure
 	errors.As(err, &coded)
+	var launch *launchError
 	switch {
 	case errors.As(err, &rpc):
 		return fmt.Sprintf("the agent returned error %d%s: %s", rpc.Code, method, rpc.Message)
@@ -97,6 +103,8 @@ func failureReason(err error, stop protocol.StopReason) string {
 		return "the agent process ended before finishing" + method
 	case errors.Is(err, context.DeadlineExceeded):
 		return "the agent did not respond in time" + method
+	case errors.As(err, &launch):
+		return "the agent's program could not be started: " + process.SystemReason(launch)
 	case stop != "":
 		return fmt.Sprintf("the agent stopped its turn early (%s)", stop)
 	case coded != nil:

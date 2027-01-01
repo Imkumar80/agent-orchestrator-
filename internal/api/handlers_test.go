@@ -116,6 +116,27 @@ func TestCreateTaskProviderAndStartupFailures(t *testing.T) {
 	}
 }
 
+// The server, not the agent, may have failed. Only the log can tell them apart.
+func TestCreateTaskLogsWhyTheStartFailed(t *testing.T) {
+	var logged bytes.Buffer
+	handler, coordinator, _, _ := newTestHandlerWithLogger(t, slog.New(slog.NewJSONHandler(&logged, nil)))
+	coordinator.session = domain.Session{ID: "ses-1", Status: domain.SessionFailed, Error: &domain.ErrorInfo{Code: "session_persist_failed", Message: "could not persist the session"}}
+	coordinator.err = errors.New("update SQLite session: disk is full, api_key=SECRETSENTINEL123")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, taskRequest(t, validTaskInput(t)))
+	if response.Code != http.StatusBadGateway || strings.Contains(response.Body.String(), "disk is full") {
+		t.Fatalf("response = %d %s", response.Code, response.Body)
+	}
+	for _, want := range []string{"disk is full", `"error_code":"session_persist_failed"`, `"reason":"could not persist the session"`} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("log lacks %s: %s", want, &logged)
+		}
+	}
+	if strings.Contains(logged.String(), "SECRETSENTINEL123") {
+		t.Errorf("log contains a key: %s", &logged)
+	}
+}
+
 func TestCreateTaskLogsSanitizedProviderStartupDiagnostic(t *testing.T) {
 	var logOutput bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logOutput, nil))
