@@ -167,7 +167,12 @@ func newTestServer(t *testing.T, settings map[string]string, agentDelay time.Dur
 		t.Fatal(err)
 	}
 	s.start(t)
-	t.Cleanup(func() { s.kill() })
+	t.Cleanup(func() {
+		s.kill() // It has ended, so its log is complete.
+		if t.Failed() {
+			t.Logf("log of the last server:\n%s", s.output)
+		}
+	})
 	return s
 }
 
@@ -350,6 +355,33 @@ func TestTaskLimitFreesSlots(t *testing.T) {
 			_, err := s.CreateTask(context.Background(), s.task(id, "ok"))
 			return err == nil
 		})
+	}
+}
+
+func TestAgentThatCannotStartIsExplainedInTheLog(t *testing.T) {
+	t.Parallel()
+	program := filepath.Join(t.TempDir(), "agent.exe")
+	data, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(program, data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	definition, _ := json.Marshal(config.ACPProcess{Name: domain.ProviderOpenCode, Executable: program})
+	s := newTestServer(t, map[string]string{config.EnvACPConfig: string(definition)}, 0)
+	if err := os.Remove(program); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateTask(context.Background(), s.task("one", "ok"))
+	assertAPIError(t, err, http.StatusBadGateway, "provider_start_failed")
+	const want = "the agent's program could not be started: "
+	if sessions, err := s.ListSessions(context.Background()); err != nil || len(sessions) != 1 || sessions[0].Error == nil || !strings.Contains(sessions[0].Error.Message, want) {
+		t.Errorf("sessions = %+v, %v", sessions, err)
+	}
+	s.kill()
+	if log := s.output.String(); !strings.Contains(log, "provider startup failed") || !strings.Contains(log, want) {
+		t.Errorf("the log does not say why:\n%s", log)
 	}
 }
 

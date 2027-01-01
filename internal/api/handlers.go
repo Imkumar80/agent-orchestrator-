@@ -184,12 +184,16 @@ func (h *Handler) logProviderStartupFailure(task domain.Task, session domain.Ses
 			attrs = append(attrs, "os_error", diagnostic.OSErrorSummary)
 		}
 	} else {
+		// Not reported by the agent's adapter. The server itself may have failed,
+		// for example to save the session, so the error is needed to tell.
 		attrs = append(attrs,
 			"startup_stage", "unknown",
 			"diagnostic_category", "unclassified",
-			"process_created", false,
-			"thread_started", false,
+			"error", redact.Error(err.Error()),
 		)
+	}
+	if session.Error != nil { // Already redacted and bounded for its stored session.
+		attrs = append(attrs, "error_code", session.Error.Code, "reason", session.Error.Message)
 	}
 	h.logger.Error("provider startup failed", attrs...)
 }
