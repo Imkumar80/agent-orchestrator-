@@ -34,7 +34,41 @@ func TestMain(m *testing.M) {
 	case name == "node" && len(os.Args) > 1 && strings.Contains(filepath.ToSlash(os.Args[1]), "claude-agent-acp/dist/index.js"):
 		installedClaude(os.Args[2:])
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if programCopy != "" {
+		_ = os.RemoveAll(filepath.Dir(programCopy))
+	}
+	os.Exit(code)
+}
+
+var programCopy string
+
+// testProgram is the file that the fake programs are linked to. Some versions of
+// Windows refuse to delete any link to a running program, so there it is a copy.
+func testProgram(t *testing.T) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		return self
+	}
+	if programCopy == "" {
+		folder, err := os.MkdirTemp("", "fake-programs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(self)
+		if err != nil {
+			t.Fatal(err)
+		}
+		programCopy = filepath.Join(folder, "program.exe")
+		if err := os.WriteFile(programCopy, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return programCopy
 }
 
 // behaviour reads a file next to the fake agent. Every start is recorded there.
@@ -175,12 +209,9 @@ func newComputer(t *testing.T, programs ...string) *computer {
 		if runtime.GOOS == "windows" {
 			program += ".exe"
 		}
-		self, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Link(self, filepath.Join(c.bin, program)); err != nil {
-			data, err := os.ReadFile(self)
+		source := testProgram(t)
+		if err := os.Link(source, filepath.Join(c.bin, program)); err != nil {
+			data, err := os.ReadFile(source)
 			if err != nil {
 				t.Fatal(err)
 			}
