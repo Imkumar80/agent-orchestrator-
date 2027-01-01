@@ -103,7 +103,7 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 				fmt.Fprintf(r.Out, "%s: %s: %s\n", t.ID, name, safe(text))
 			}
 		}
-		if t.Status != objective.TaskSuperseded {
+		if t.Status != objective.TaskSuperseded && t.Status != objective.TaskFailed {
 			note("problem", t.Error)
 		}
 		note("files outside its plan", strings.Join(t.Unowned, ", "))
@@ -129,6 +129,7 @@ func (r Runner) objectiveShow(ctx context.Context, store *objective.Store, o *ob
 			}
 		}
 	}
+	r.printFailures(o)
 	r.printReviews(o)
 	tested := "no commit"
 	if o.VerifiedCommit != "" {

@@ -204,6 +204,7 @@ func TestACPAgent(t *testing.T) {
 				continue
 			}
 			if mode == "process-exit" {
+				_, _ = os.Stderr.WriteString(os.Getenv("ORCH_ACP_LAST_WORDS"))
 				os.Exit(9)
 			}
 			if mode == "stdout-eof" {

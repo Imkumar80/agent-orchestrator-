@@ -123,6 +123,29 @@ func TestStrayOutputIsReportedButMalformedMessagesFail(t *testing.T) {
 	assertReason(t, err, "invalid protocol message")
 }
 
+// Only a line that names a known cause is taken from the agent's error output.
+func TestEndedAgentSaysWhy(t *testing.T) {
+	for output, want := range map[string]string{
+		"notes about the task\nAPI Error: 401 Unauthorized\nmore notes\n":  "API Error: 401 Unauthorized",
+		"API Error: 429 Too Many Requests\n":                              "429 Too Many Requests",
+		"notes about the task\n":                                          "",
+		strings.Repeat("x", 9000) + " 401 Unauthorized half a line\ny\n": "",
+	} {
+		p, _, request := fixture(t, "process-exit", func(c *Config) { c.Environment["ORCH_ACP_LAST_WORDS"] = output })
+		ref, err := p.Start(bounded(t), request)
+		if err == nil {
+			err = p.Wait(bounded(t), ref)
+		}
+		assertReason(t, err, "process ended before finishing")
+		var reason ports.ProviderFailureReason
+		errors.As(err, &reason)
+		text := reason.ProviderFailureReason()
+		if !strings.Contains(text, want) || strings.Contains(text, "notes") || want == "" && strings.Contains(text, "401") {
+			t.Errorf("reason = %q, want %q", text, want)
+		}
+	}
+}
+
 func assertReason(t *testing.T, err error, want string) {
 	t.Helper()
 	var reason ports.ProviderFailureReason

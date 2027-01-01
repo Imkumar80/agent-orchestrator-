@@ -21,7 +21,7 @@ import (
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
 )
 
-const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] [--test-timeout DURATION] [--context] -- TEST_COMMAND [ARGS...]"
+const runUsage = "usage: agent-orchestrator run --description TEXT [--provider NAME] [--repo DIR] [--model NAME] [--strong-model NAME] [--attempts N] [--budget TOKENS] [--test-timeout DURATION] [--context] [-- TEST_COMMAND [ARGS...]]"
 
 // maxFailureBytes limits how much test output is sent back to the agent.
 const maxFailureBytes = 4000
@@ -49,6 +49,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	fs.Usage = func() {
 		fmt.Fprintln(r.Out, runUsage)
 		fmt.Fprintln(r.Out, "Run a task in a separate git worktree, then test the result. Nothing is merged.")
+		fmt.Fprintln(r.Out, "Without TEST_COMMAND, the one that setup saved for this repository is used.")
 		fmt.Fprintln(r.Out, "TEST_COMMAND runs the agent's code with your own permissions, outside any sandbox.")
 	}
 	description := fs.String("description", "", "task description")
@@ -67,7 +68,7 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 		return err
 	}
 	test := fs.Args()
-	if strings.TrimSpace(*description) == "" || len(test) == 0 {
+	if strings.TrimSpace(*description) == "" || len(test) == 0 && (r.project == nil || len(r.project.TestCommand) == 0) {
 		return errors.New(runUsage)
 	}
 	if *attempts < 1 || *budget < 0 || *testTimeout < 0 {
@@ -97,6 +98,14 @@ func (r Runner) run(ctx context.Context, c *client.Client, args []string) error 
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return fmt.Errorf("the repository needs at least one commit: %w", err)
+	}
+	if len(test) == 0 {
+		if test = r.projectTest(root); test == nil {
+			return fmt.Errorf("setup saved a test command only for %s; name one for this repository after --", r.project.Workspace)
+		}
+	}
+	if err := checkTestCommand(ctx, root, base, test); err != nil {
+		return notStarted("The run", err)
 	}
 	dirty, err := git(ctx, root, "status", "--porcelain")
 	if err != nil {

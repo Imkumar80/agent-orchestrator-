@@ -13,6 +13,7 @@ import (
 
 	protocol "github.com/Imkumar80/agent-orchestrator-/internal/acp"
 	"github.com/Imkumar80/agent-orchestrator-/internal/domain"
+	diagnosis "github.com/Imkumar80/agent-orchestrator-/internal/failure"
 	"github.com/Imkumar80/agent-orchestrator-/internal/ports"
 	"github.com/Imkumar80/agent-orchestrator-/internal/process"
 	"github.com/Imkumar80/agent-orchestrator-/internal/providers"
@@ -110,6 +111,29 @@ func failureReason(err error, stop protocol.StopReason) string {
 		return strings.ReplaceAll(coded.Code, "_", " ")
 	}
 	return "the agent failed" + method
+}
+
+// diagnosed adds a known cause from the agent's error output, if the reason names
+// none or only says that the process ended. The caller holds r.mu.
+func (r *execution) diagnosed(reason string) string {
+	cause, _ := diagnosis.Explain(reason)
+	if cause != "" && !strings.Contains(reason, "process ended") && !strings.Contains(reason, "respond in time") {
+		return reason
+	}
+	tail := string(r.stderrTail)
+	if r.stderrCut { // Half a line could hold half a key, which redaction misses.
+		_, tail, _ = strings.Cut(tail, "\n")
+	}
+	if line := diagnosis.Diagnostic(tail); line != "" {
+		return reason + ": " + line
+	}
+	return reason
+}
+
+func (r *execution) withDiagnostic(reason string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.diagnosed(reason)
 }
 
 // Send is the blocking one-turn execution path, also used by Start for the
@@ -374,6 +398,9 @@ func (p *Provider) finalize(r *execution, result protocol.PromptResult, promptEr
 		if outcome != nil && outcome != context.Canceled {
 			var coded *Failure
 			reason := failureReason(errors.Join(promptErr, fault), result.StopReason)
+			if result.StopReason == "" {
+				reason = r.diagnosed(reason)
+			}
 			if count := r.refused.Load(); count > 0 {
 				reason += fmt.Sprintf(" after %d permission request(s) were refused by policy %q", count, p.config.PermissionPolicy)
 			}

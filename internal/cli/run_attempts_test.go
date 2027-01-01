@@ -112,6 +112,10 @@ func readRunLog(t *testing.T) string {
 
 func TestRunRecordsEachAttempt(t *testing.T) {
 	gate := []string{os.Args[0], "-test.run=^TestRunGateHelper$"}
+	broken := filepath.Join(t.TempDir(), "broken.exe") // Found, but not a program.
+	if err := os.WriteFile(broken, []byte("no program"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	const notStarted = `{"error":{"code":"provider_start_failed","message":"no start","session_id":"failed-1"}}`
 	for _, test := range []struct {
 		name     string
@@ -130,7 +134,7 @@ func TestRunRecordsEachAttempt(t *testing.T) {
 			[]string{"s1 failed not_run 100 agent session ended as failed"}, false, true},
 		{"agent changes nothing", []fakeAttempt{{}}, gate, nil,
 			[]string{"s1 completed not_run 100 the agent changed nothing"}, false, true},
-		{"test command does not exist", []fakeAttempt{{write: "fixed"}}, []string{"no-such-test-command"}, nil,
+		{"test command cannot start", []fakeAttempt{{write: "fixed"}}, []string{broken}, nil,
 			[]string{"s1 completed not_run 100 the test command did not finish"}, false, true},
 		{"usage not reported", []fakeAttempt{{write: "bad", noUsage: true}, {write: "fixed"}}, gate, nil,
 			[]string{"s1 completed failed null tests failed", "s2 completed passed 200 "}, true, false},

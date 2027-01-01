@@ -151,6 +151,17 @@ func TestReadinessServiceDoesNotClaimHealthySystemFromHTTPAlone(t *testing.T) {
 	s.probeMu.Unlock()
 }
 
+func TestReadyNeedsNoModelTest(t *testing.T) {
+	t.Setenv("ORCH_READINESS_HELPER", "1")
+	for _, auth := range []string{"yes", "no"} {
+		t.Setenv("ORCH_READINESS_AUTH", auth)
+		s := &Service{Config: config.Config{Workspace: t.TempDir(), CodexExecutable: os.Args[0], EnabledProviders: []domain.AgentProvider{domain.ProviderCodex}}, DatabaseCheck: func(context.Context) error { return nil }}
+		if r := s.Report(context.Background(), true); r.Ready != (auth == "yes") || r.Providers[0].Model.State != "unverified" {
+			t.Errorf("signed in: %s, report = %+v", auth, r)
+		}
+	}
+}
+
 func TestEveryEnabledProviderMustBeReady(t *testing.T) {
 	s := &Service{Config: config.Config{Workspace: t.TempDir(), EnabledProviders: []domain.AgentProvider{domain.ProviderCodex, domain.ProviderClaude}}, DatabaseCheck: func(context.Context) error { return nil }, cached: map[domain.AgentProvider]Provider{domain.ProviderCodex: {Name: domain.ProviderCodex, Ready: true}, domain.ProviderClaude: {Name: domain.ProviderClaude, Authentication: Fact{State: "authentication_required"}, Ready: false}}}
 	if s.Report(context.Background(), false).Ready {

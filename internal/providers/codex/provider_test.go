@@ -724,6 +724,10 @@ func TestStartupDiagnosticTimeout(t *testing.T) {
 	if diagnostic.Category != "startup_timeout" || !diagnostic.ProcessCreated || diagnostic.ThreadStarted {
 		t.Fatalf("startup diagnostic = %#v", diagnostic)
 	}
+	var reason ports.ProviderFailureReason
+	if !errors.As(err, &reason) || !strings.Contains(reason.ProviderFailureReason(), "timed out") {
+		t.Fatalf("no reason for the timeout: %v", err)
+	}
 }
 
 func TestProviderStartupErrorUnwrapsCauseThroughWrapping(t *testing.T) {
